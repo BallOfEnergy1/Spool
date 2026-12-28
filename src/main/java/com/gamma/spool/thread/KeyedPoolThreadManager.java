@@ -2,6 +2,8 @@ package com.gamma.spool.thread;
 
 import java.util.Arrays;
 import java.util.Optional;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -69,6 +71,12 @@ public class KeyedPoolThreadManager extends RollingAverageWrapper {
             8192, // 8192 is the default capacity; will be expanded as needed.
             (o1, o2) -> Boolean.compare(o2.isDone(), o1.isDone())));
 
+    /**
+     * Tasks of keys without a thread. These are executed by the thread which waits for the tasks, but only after all
+     * the others were given to their threads.
+     */
+    private final Queue<Runnable> remappedTasks = new ConcurrentLinkedQueue<>();
+
     protected IntSet keys;
     protected IntSet mappedKeys;
     protected IntSet allKeys;
@@ -85,7 +93,8 @@ public class KeyedPoolThreadManager extends RollingAverageWrapper {
     protected int threads;
     protected final int threadLimit;
 
-    protected boolean isDisabled;
+    /** Enabled again by the thread of the timer. */
+    protected volatile boolean isDisabled;
 
     @Override
     public Optional<Throwable> getPendingExceptionIfAny() {
@@ -329,12 +338,13 @@ public class KeyedPoolThreadManager extends RollingAverageWrapper {
                         "KeyedPoolThreadManager ({}) moving remapped thread ({}) to main pool due to pool size.",
                         this.getName(),
                         threadKey);
-                    addKeyedThread(threadKey, keyDefaultRemap.get(threadKey));
-                    keyDefaultRemap.remove(threadKey);
+                    String threadName = keyDefaultRemap.remove(threadKey);
+                    threads--;
                     mappedKeys = null;
-                    keys = null;
                     allKeys = null;
-                } else this.execute(MAIN_THREAD_KEY, task); // Execute it under the default thread.
+                    addKeyedThread(threadKey, threadName);
+                    this.execute(threadKey, task);
+                } else remappedTasks.add(task);
             }
             return;
         }
@@ -380,12 +390,13 @@ public class KeyedPoolThreadManager extends RollingAverageWrapper {
                         "KeyedPoolThreadManager ({}) moving remapped thread ({}) to main pool due to pool size.",
                         this.getName(),
                         threadKey);
-                    addKeyedThread(threadKey, keyDefaultRemap.get(threadKey));
-                    keyDefaultRemap.remove(threadKey);
+                    String threadName = keyDefaultRemap.remove(threadKey);
+                    threads--;
                     mappedKeys = null;
                     allKeys = null;
-                    keys = null;
-                } else this.execute(MAIN_THREAD_KEY, task, arg1); // Execute it under the default thread.
+                    addKeyedThread(threadKey, threadName);
+                    this.execute(threadKey, task, arg1);
+                } else remappedTasks.add(() -> finalTask.accept(arg1));
             }
             return;
         }
@@ -431,12 +442,13 @@ public class KeyedPoolThreadManager extends RollingAverageWrapper {
                         "KeyedPoolThreadManager ({}) moving remapped thread ({}) to main pool due to pool size.",
                         this.getName(),
                         threadKey);
-                    addKeyedThread(threadKey, keyDefaultRemap.get(threadKey));
-                    keyDefaultRemap.remove(threadKey);
+                    String threadName = keyDefaultRemap.remove(threadKey);
+                    threads--;
                     mappedKeys = null;
                     allKeys = null;
-                    keys = null;
-                } else this.execute(MAIN_THREAD_KEY, task, arg1, arg2); // Execute it under the default thread.
+                    addKeyedThread(threadKey, threadName);
+                    this.execute(threadKey, task, arg1, arg2);
+                } else remappedTasks.add(() -> finalTask.accept(arg1, arg2));
             }
             return;
         }
@@ -452,67 +464,63 @@ public class KeyedPoolThreadManager extends RollingAverageWrapper {
         } else futures.enqueue(service.submit(() -> finalTask.accept(arg1, arg2)));
     }
 
-    private int updateCache = 0;
-
+    /**
+     * This always waits for all the tasks. A task which isn't done would otherwise overlap with the one of the next
+     * tick, so with two threads ticking the same dimension.
+     */
     public void waitUntilAllTasksDone(boolean timeout) {
-        if (isDisabled) {
-            return;
+        int timeoutTime = timeout ? ThreadManagerConfig.globalRunningSingleThreadTimeout
+            : ThreadManagerConfig.globalTerminatingSingleThreadTimeout; // milliseconds
+
+        Throwable error = null;
+        boolean interrupted = false;
+
+        for (Runnable task; (task = remappedTasks.poll()) != null;) {
+            try {
+                task.run();
+            } catch (Throwable throwable) {
+                if (error == null) error = throwable;
+            }
         }
 
-        // This section allows for dictating a *total* timeout time, meaning after `timeoutTime` milliseconds *total*,
-        // tasks will begin being canceled.
-
-        int timeoutTime;
-        if (timeout) timeoutTime = ThreadManagerConfig.globalRunningSingleThreadTimeout / keyedPool.size(); // milliseconds
-        else timeoutTime = ThreadManagerConfig.globalTerminatingSingleThreadTimeout / keyedPool.size(); // milliseconds
-
-        long elapsedTime = 0;
+        // Only from here on, as the tasks above would have taken just as long without any threads.
+        long start = System.nanoTime();
 
         while (!futures.isEmpty()) {
             Future<?> future = futures.dequeue();
-            long time = System.nanoTime();
-            try {
-                if (future != null && !future.isDone()) // For some reason this happens sometimes...
-                    future.get(Math.max(timeoutTime - elapsedTime, 0), TimeUnit.MILLISECONDS);
-            } catch (InterruptedException | ExecutionException e) {
-                throw new RuntimeException("Failed execution for task.", e);
-            } catch (TimeoutException e) {
-                if (DebugConfig.debugLogging)
-                    SpoolLogger.debugWarn("Keyed pool ({}) did not finish all tasks in time!", name);
-                SpoolLogger.warnRateLimited("Keyed pool ({}) did not finish all tasks in time!", name);
-                break;
-            }
-            elapsedTime += TimeUnit.MILLISECONDS.convert(System.nanoTime() - time, TimeUnit.NANOSECONDS);
-        }
-
-        timeWaiting = TimeUnit.NANOSECONDS.convert(elapsedTime, TimeUnit.MILLISECONDS);
-
-        if (!futures.isEmpty()) {
-            if (ThreadManagerConfig.dropTasksOnTimeout) {
-                if (DebugConfig.debugLogging)
-                    SpoolLogger.debugWarn("Pool ({}) dropped {} updates.", name, futures.size());
-                else if (!SpoolLogger
-                    .warnRateLimited("Pool ({}) dropped {} updates.", name, futures.size() + updateCache))
-                    updateCache += futures.size();
-                else updateCache = 0;
-                while (!futures.isEmpty()) cancelFuture(futures.dequeue());
-            } else {
-                if (DebugConfig.debugLogging) SpoolLogger.debugWarn(
-                    "Pool ({}) overflowed {} updates, they will be executed whenever possible to avoid dropping updates.",
-                    name,
-                    futures.size());
-                else if (!SpoolLogger.warnRateLimited(
-                    "Pool ({}) overflowed {} updates, they will be executed whenever possible to avoid dropping updates.",
-                    name,
-                    futures.size() + updateCache)) updateCache += futures.size();
-                else updateCache = 0;
+            while (true) {
+                try {
+                    future.get(timeoutTime, TimeUnit.MILLISECONDS);
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (ExecutionException e) {
+                    // The other tasks still need to finish first.
+                    if (error == null) error = e.getCause();
+                    break;
+                } catch (TimeoutException e) {
+                    SpoolLogger.warn(
+                        "Keyed pool ({}) is still waiting for its tasks after {} ms.",
+                        name,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                }
             }
         }
+
+        if (interrupted) Thread.currentThread()
+            .interrupt();
+        timeWaiting = System.nanoTime() - start;
+
         if (DebugConfig.debug) {
             timeExecuting = timeSpentExecuting.getAndSet(0);
             timeOverhead = overhead.getAndSet(0);
             updateTimes();
         }
+
+        // Rethrown as they are, so a crash report still has the details about the world.
+        if (error instanceof RuntimeException) throw (RuntimeException) error;
+        if (error instanceof Error) throw (Error) error;
+        if (error != null) throw new RuntimeException("Failed execution for task.", error);
     }
 
     // The below functions don't really make sense in this context,

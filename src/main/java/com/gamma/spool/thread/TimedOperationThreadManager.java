@@ -8,6 +8,7 @@ import java.util.function.Consumer;
 import com.gamma.spool.core.SpoolLogger;
 
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
+import it.unimi.dsi.fastutil.longs.Long2LongMaps;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 
 /**
@@ -21,7 +22,7 @@ public class TimedOperationThreadManager extends ThreadManager {
         super(name, threads);
     }
 
-    public final Long2LongMap taskMap = new Long2LongOpenHashMap();
+    public final Long2LongMap taskMap = Long2LongMaps.synchronize(new Long2LongOpenHashMap());
 
     @Override
     public void startPool() {

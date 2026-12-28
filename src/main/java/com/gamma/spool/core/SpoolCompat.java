@@ -20,6 +20,7 @@ public class SpoolCompat {
         HODGEPODGE("hodgepodge", "com.mitchej123.hodgepodge.core.HodgepodgeCore"),
         SUPERNOVA("supernova", "com.mitchej123.supernova.core.SupernovaCore"),
         ARCHAICFIX("archaicfix", "org.embeddedt.archaicfix.ArchaicCore"),
+        GTNHLIB("gtnhlib", "com.gtnewhorizon.gtnhlib.core.GTNHLibCore"),
         HBM("hbm", "com.hbm.main.MainRegistry", true);
 
         public final String modID;

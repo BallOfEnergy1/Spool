@@ -5,6 +5,7 @@ import java.util.ArrayList;
 
 import org.spongepowered.asm.lib.ClassReader;
 import org.spongepowered.asm.lib.Opcodes;
+import org.spongepowered.asm.lib.Type;
 import org.spongepowered.asm.lib.tree.AbstractInsnNode;
 import org.spongepowered.asm.lib.tree.AnnotationNode;
 import org.spongepowered.asm.lib.tree.ClassNode;
@@ -15,6 +16,7 @@ import org.spongepowered.asm.lib.tree.InsnNode;
 import org.spongepowered.asm.lib.tree.JumpInsnNode;
 import org.spongepowered.asm.lib.tree.LabelNode;
 import org.spongepowered.asm.lib.tree.LocalVariableNode;
+import org.spongepowered.asm.lib.tree.MethodInsnNode;
 import org.spongepowered.asm.lib.tree.MethodNode;
 import org.spongepowered.asm.lib.tree.TryCatchBlockNode;
 import org.spongepowered.asm.lib.tree.VarInsnNode;
@@ -139,6 +141,9 @@ public class SynchronizationInjectionHelper {
             for (MethodNode targetMethodNode : classNode.methods) {
                 if (!mixinMethodNode.name.equals(targetMethodNode.name)
                     || !mixinMethodNode.desc.equals(targetMethodNode.desc)) continue;
+                String lockMethod = getLockMethod(mixinMethodNode);
+                if (lockMethod != null) injectLock(classNode, targetMethodNode, lockMethod);
+
                 String[] fieldDescriptors = hasSynchronizeAnnotation(mixinMethodNode);
                 if (fieldDescriptors == null) continue;
                 for (String fieldDescriptor : fieldDescriptors) {
@@ -179,6 +184,102 @@ public class SynchronizationInjectionHelper {
             }
         }
         return null;
+    }
+
+    /** @return the value of {@link com.gamma.spool.api.annotations.Synchronize#lock}, or null if there is none. */
+    private static String getLockMethod(MethodNode methodNode) {
+        if (methodNode.visibleAnnotations == null) return null;
+        for (AnnotationNode annotationNode : methodNode.visibleAnnotations) {
+            if (!"Lcom/gamma/spool/api/annotations/Synchronize;".equals(annotationNode.desc)
+                || annotationNode.values == null) continue;
+            for (int i = 0; i < annotationNode.values.size(); i += 2) {
+                if ("lock".equals(annotationNode.values.get(i))) {
+                    String name = (String) annotationNode.values.get(i + 1);
+                    return name.isEmpty() ? null : name;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Turns the method into this:
+     *
+     * <pre>
+     * 
+     * {
+     *     &#64;code
+     *     Lock lock = lockMethod(arguments);
+     *     try {
+     *         // original method contents
+     *     } finally {
+     *         if (lock != null) lock.unlock();
+     *     }
+     * }
+     * </pre>
+     */
+    private static void injectLock(ClassNode classNode, MethodNode targetNode, String lockMethodName) {
+        MethodNode lockMethod = null;
+        for (MethodNode method : classNode.methods) if (method.name.equals(lockMethodName)) lockMethod = method;
+
+        String error = null;
+        if (lockMethod == null) error = "doesn't exist";
+        else if (!lockMethod.desc.equals(
+            targetNode.desc.substring(0, targetNode.desc.indexOf(')') + 1) + "Ljava/util/concurrent/locks/Lock;"))
+            error = "has the wrong parameters or doesn't return a Lock";
+        else if (Bytecode.isStatic(lockMethod) != Bytecode.isStatic(targetNode))
+            error = "has to be static if (and only if) the other method is";
+        else if (targetNode.instructions.getFirst() == null) error = "can't be used on an abstract method";
+        if (error != null) throw new IllegalArgumentException(
+            "Lock method " + lockMethodName + " for " + targetNode.name + " in " + classNode.name + " " + error);
+
+        int lockLocal = targetNode.maxLocals++;
+        int exceptionLocal = targetNode.maxLocals++;
+        LabelNode startLabel = new LabelNode();
+        LabelNode handlerLabel = new LabelNode();
+
+        InsnList before = new InsnList();
+        int argument = 0;
+        if (!Bytecode.isStatic(targetNode)) before.add(new VarInsnNode(Opcodes.ALOAD, argument++));
+        for (Type type : Type.getArgumentTypes(targetNode.desc)) {
+            before.add(new VarInsnNode(type.getOpcode(Opcodes.ILOAD), argument));
+            argument += type.getSize();
+        }
+        int opcode = Bytecode.isStatic(lockMethod) ? Opcodes.INVOKESTATIC
+            : (lockMethod.access & Opcodes.ACC_PRIVATE) != 0 ? Opcodes.INVOKESPECIAL : Opcodes.INVOKEVIRTUAL;
+        before.add(new MethodInsnNode(opcode, classNode.name, lockMethod.name, lockMethod.desc, false));
+        before.add(new VarInsnNode(Opcodes.ASTORE, lockLocal));
+        before.add(startLabel);
+
+        for (AbstractInsnNode node : targetNode.instructions.toArray()) {
+            if (node.getOpcode() >= Opcodes.IRETURN && node.getOpcode() <= Opcodes.RETURN)
+                targetNode.instructions.insertBefore(node, createUnlock(lockLocal));
+        }
+
+        InsnList after = new InsnList();
+        after.add(handlerLabel);
+        after.add(new VarInsnNode(Opcodes.ASTORE, exceptionLocal));
+        after.add(createUnlock(lockLocal));
+        after.add(new VarInsnNode(Opcodes.ALOAD, exceptionLocal));
+        after.add(new InsnNode(Opcodes.ATHROW));
+
+        targetNode.instructions.insertBefore(targetNode.instructions.getFirst(), before);
+        targetNode.instructions.add(after);
+        // The last one, so exceptions which the method catches itself don't end up here.
+        targetNode.tryCatchBlocks.add(new TryCatchBlockNode(startLabel, handlerLabel, handlerLabel, null));
+        targetNode.maxStack = Math.max(targetNode.maxStack + 1, argument);
+    }
+
+    /** The return value can stay on the stack during this. */
+    private static InsnList createUnlock(int lockLocal) {
+        InsnList list = new InsnList();
+        LabelNode skipLabel = new LabelNode();
+        list.add(new VarInsnNode(Opcodes.ALOAD, lockLocal));
+        list.add(new JumpInsnNode(Opcodes.IFNULL, skipLabel));
+        list.add(new VarInsnNode(Opcodes.ALOAD, lockLocal));
+        list.add(new MethodInsnNode(Opcodes.INVOKEINTERFACE, "java/util/concurrent/locks/Lock", "unlock", "()V", true));
+        list.add(skipLabel);
+        return list;
     }
 
     private static boolean isFieldStatic(String ownerClass, String fieldName) {

@@ -10,14 +10,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import com.gamma.spool.config.ConcurrentConfig;
-import com.gamma.spool.core.SpoolCompat;
+import com.gamma.spool.util.ThreadIntCache;
 
 // Apply after Hodgepodge.
 @Mixin(value = IntCache.class, priority = 1001)
 public abstract class IntCacheMixin {
 
     @Unique
-    private static final boolean spool$REMOVED = ConcurrentConfig.removeIntCache;
+    private static final boolean spool$REMOVED = ConcurrentConfig.removeIntCache
+        && !ThreadIntCache.isReplacedByHodgepodge();
 
     /**
      * @author BallOfEnergy01
@@ -25,7 +26,9 @@ public abstract class IntCacheMixin {
      */
     @Inject(method = "resetIntCache", at = @At("HEAD"), cancellable = true)
     private static void resetIntCache(CallbackInfo ci) {
-        if (spool$REMOVED && !SpoolCompat.isModLoadedFast(SpoolCompat.CompatibleMods.HODGEPODGE)) ci.cancel();
+        if (!spool$REMOVED) return;
+        ThreadIntCache.reset();
+        ci.cancel();
     }
 
     /**
@@ -34,7 +37,6 @@ public abstract class IntCacheMixin {
      */
     @Inject(method = "getIntCache", at = @At("HEAD"), cancellable = true)
     private static void getIntCache(int p_76445_0_, CallbackInfoReturnable<int[]> cir) {
-        if (spool$REMOVED && !SpoolCompat.isModLoadedFast(SpoolCompat.CompatibleMods.HODGEPODGE))
-            cir.setReturnValue(new int[p_76445_0_]);
+        if (spool$REMOVED) cir.setReturnValue(ThreadIntCache.get(p_76445_0_));
     }
 }

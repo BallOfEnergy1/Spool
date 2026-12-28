@@ -49,6 +49,11 @@ public class ForkThreadManager extends RollingAverageWrapper {
         }
     }
 
+    /** @return how many threads there can be at most */
+    public int getMaxThreads() {
+        return threads;
+    }
+
     @Override
     public int getNumThreads() {
         return pool.getPoolSize();
@@ -127,14 +132,14 @@ public class ForkThreadManager extends RollingAverageWrapper {
         Runnable finalTask = task;
         if (DebugConfig.debug) {
             long time = System.nanoTime();
-            pool.submit(() -> {
+            pool.execute(() -> {
                 long timeInternal = System.nanoTime();
                 finalTask.run();
                 timeSpentExecuting.addAndGet(System.nanoTime() - timeInternal);
             });
             overhead.addAndGet(System.nanoTime() - time);
         } else {
-            pool.submit(task);
+            pool.execute(task);
         }
     }
 
@@ -148,14 +153,14 @@ public class ForkThreadManager extends RollingAverageWrapper {
         Consumer<A> finalTask = task;
         if (DebugConfig.debug) {
             long time = System.nanoTime();
-            pool.submit(() -> {
+            pool.execute(() -> {
                 long timeInternal = System.nanoTime();
                 finalTask.accept(arg1);
                 timeSpentExecuting.addAndGet(System.nanoTime() - timeInternal);
             });
             overhead.addAndGet(System.nanoTime() - time);
         } else {
-            pool.submit(() -> finalTask.accept(arg1));
+            pool.execute(() -> finalTask.accept(arg1));
         }
     }
 
@@ -169,14 +174,14 @@ public class ForkThreadManager extends RollingAverageWrapper {
         BiConsumer<A, B> finalTask = task;
         if (DebugConfig.debug) {
             long time = System.nanoTime();
-            pool.submit(() -> {
+            pool.execute(() -> {
                 long timeInternal = System.nanoTime();
                 finalTask.accept(arg1, arg2);
                 timeSpentExecuting.addAndGet(System.nanoTime() - timeInternal);
             });
             overhead.addAndGet(System.nanoTime() - time);
         } else {
-            pool.submit(() -> finalTask.accept(arg1, arg2));
+            pool.execute(() -> finalTask.accept(arg1, arg2));
         }
     }
 

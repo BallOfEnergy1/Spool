@@ -192,6 +192,7 @@ public class GuiStats extends GuiScreen {
             topLevelStatsEntry.add("Distance threading", ThreadsConfig.isDistanceThreadingEnabled());
             topLevelStatsEntry.add("Dimension threading", ThreadsConfig.isDimensionThreadingEnabled());
             topLevelStatsEntry.add("Entity AI threading", ThreadsConfig.isEntityAIThreadingEnabled());
+            topLevelStatsEntry.add("Random tick threading", ThreadsConfig.isRandomTickThreadingEnabled());
 
             Entry topLevelManagerEntry = new Entry("Managers:");
             for (IThreadManager manager : SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS.values()) {
@@ -309,15 +310,17 @@ public class GuiStats extends GuiScreen {
 
             if (manager instanceof TimedOperationThreadManager toThreadManager) {
                 Entry keysEntry = new Entry("Current tasks:");
-                for (Long2LongMap.Entry entry : toThreadManager.taskMap.long2LongEntrySet()) {
-                    long currentTime = System.currentTimeMillis();
-                    long key = entry.getLongKey();
-                    long value = entry.getLongValue();
-                    Entry taskEntry = new Entry("Task scheduled", Math.abs(currentTime - key) + " ms ago");
-                    taskEntry.add("Time delay", ((value - key) + " ms"));
-                    taskEntry.add("Finish time", (value + " ms"));
-                    taskEntry.add("Finishes in", ((value - currentTime) + " ms"));
-                    keysEntry.add(taskEntry);
+                synchronized (toThreadManager.taskMap) { // Tasks remove themselves once they are done.
+                    for (Long2LongMap.Entry entry : toThreadManager.taskMap.long2LongEntrySet()) {
+                        long currentTime = System.currentTimeMillis();
+                        long key = entry.getLongKey();
+                        long value = entry.getLongValue();
+                        Entry taskEntry = new Entry("Task scheduled", Math.abs(currentTime - key) + " ms ago");
+                        taskEntry.add("Time delay", ((value - key) + " ms"));
+                        taskEntry.add("Finish time", (value + " ms"));
+                        taskEntry.add("Finishes in", ((value - currentTime) + " ms"));
+                        keysEntry.add(taskEntry);
+                    }
                 }
                 managerEntry.add(keysEntry);
             }

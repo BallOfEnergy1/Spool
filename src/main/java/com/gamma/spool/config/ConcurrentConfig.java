@@ -15,7 +15,7 @@ public class ConcurrentConfig {
     // @Config.Name("Enable concurrent world?")
     // public static boolean enableConcurrentWorldAccess;
 
-    @Config.Comment("When enabled, removes Minecraft's IntCache for better concurrency. This can slow down world generation on lower Java versions (Java <17), though it significantly increases world generation stability, especially during async generation.")
+    @Config.Comment("When enabled, replaces Minecraft's IntCache with one for every thread. Without this, multiple threads generating terrain (dimension, distance or async) will generate wrong biomes and crash. This has no effect if Hodgepodge's fastIntCache is enabled.")
     @Config.DefaultBoolean(true)
     @Config.Name("Remove IntCache?")
     public static boolean removeIntCache;

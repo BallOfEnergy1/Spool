@@ -9,6 +9,7 @@ import com.gamma.spool.Tags;
 import com.gamma.spool.api.SpoolAPI;
 import com.gamma.spool.api.annotations.SkipSpoolASMChecks;
 import com.gamma.spool.commands.CommandSpool;
+import com.gamma.spool.compat.hbm.HBMCompat;
 import com.gamma.spool.config.APIConfig;
 import com.gamma.spool.config.DebugConfig;
 import com.gamma.spool.config.ThreadManagerConfig;
@@ -19,7 +20,6 @@ import com.gamma.spool.statistics.StatisticsManager;
 import com.gamma.spool.thread.IThreadManager;
 import com.gamma.spool.thread.KeyedPoolThreadManager;
 import com.gamma.spool.thread.LBKeyedPoolThreadManager;
-import com.gamma.spool.thread.ManagerNames;
 import com.gamma.spool.util.BusLatchRegistry;
 import com.gamma.spool.util.distancemk2.DistanceUtil;
 import com.gamma.spool.watchdog.Watchdog;
@@ -165,31 +165,6 @@ public class Spool {
     public static void onConfigChanged(ConfigChangedEvent.OnConfigChangedEvent event) {
         if (!event.modID.equals(MODID)) return;
 
-        IThreadManager manager = SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS.get(ManagerNames.DIMENSION);
-
-        // Handle the `useLoadBalancingDimensionThreadManager` config option.
-        if (manager instanceof LBKeyedPoolThreadManager
-            && !ThreadManagerConfig.useLoadBalancingDimensionThreadManager) {
-            // Replace it before terminating the old pool to ensure old tasks get completed.
-            SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS
-                .put(ManagerNames.DIMENSION, new KeyedPoolThreadManager(manager.getName(), manager.getNumThreads()));
-            manager.terminatePool();
-
-            SpoolLogger.info("Replaced load-balancing dimension thread manager with standard thread manager.");
-            SpoolLogger.info("Lag spike may occur; dimension pool will need to be rebuilt.");
-
-        } else if (!(manager instanceof LBKeyedPoolThreadManager)
-            && ThreadManagerConfig.useLoadBalancingDimensionThreadManager) {
-                // Replace it before terminating the old pool to ensure old tasks get completed.
-                SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS.put(
-                    ManagerNames.DIMENSION,
-                    new LBKeyedPoolThreadManager(manager.getName(), manager.getNumThreads()));
-                manager.terminatePool();
-
-                SpoolLogger.info("Replaced standard dimension thread manager with load-balancing thread manager.");
-                SpoolLogger.info("Lag spike may occur; dimension pool will need to be rebuilt.");
-            }
-
         // Handle the SDB config options.
         if (DebugConfig.fullCompatLogging && !SpoolDBManager.isRunning) {
             SpoolDBManager.init();
@@ -201,7 +176,7 @@ public class Spool {
         else SpoolDBManager.stopConnections();
     }
 
-    @SubscribeEvent
+    @EventHandler
     public static void onIMCEvent(FMLInterModComms.IMCEvent event) {
         SpoolIMC.handleIMC(event);
     }
@@ -214,10 +189,15 @@ public class Spool {
 
     @EventHandler
     public void serverAboutToStart(FMLServerAboutToStartEvent event) {
+        if (SpoolCompat.isModLoadedFast(SpoolCompat.CompatibleMods.HBM)) HBMCompat.fillImmuneEntities();
+
         SpoolLogger.info("Starting Spool threads...");
 
-        SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS.values()
-            .forEach(IThreadManager::startPoolIfNeeded);
+        for (IThreadManager manager : SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS.values()) {
+            // It could have been disabled when the last world was closed, which also stopped the timer to enable it.
+            manager.enablePool();
+            manager.startPoolIfNeeded();
+        }
 
         SpoolLogger.info("Latching onto event bus!");
         BusLatchRegistry.init();
@@ -289,5 +269,6 @@ public class Spool {
         event.right.add("Distance threading: " + ThreadsConfig.isDistanceThreadingEnabled());
         event.right.add("Dimension threading: " + ThreadsConfig.isDimensionThreadingEnabled());
         event.right.add("Entity AI threading: " + ThreadsConfig.isEntityAIThreadingEnabled());
+        event.right.add("Random tick threading: " + ThreadsConfig.isRandomTickThreadingEnabled());
     }
 }

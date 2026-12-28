@@ -12,6 +12,24 @@ repositories {
         name 'CurseMaven'
         url 'https://cursemaven.com'
     }
+    // Releases of NTM: Space, for the ones which aren't on Modrinth. The version is the tag, the classifier is the version of the jar.
+    exclusiveContent {
+        forRepository {
+            ivy {
+                name 'NTM Space releases'
+                url 'https://github.com/JameH2/Hbm-s-Nuclear-Tech-GIT/releases/download/'
+                patternLayout {
+                    artifact '[revision]/HBM-NTM-.[classifier].[ext]'
+                }
+                metadataSources {
+                    artifact()
+                }
+            }
+        }
+        filter {
+            includeGroup 'com.github.JameH2'
+        }
+    }
     maven {url 'https://maven.cil.li'}
     maven {
         name 'JitPack'

@@ -43,5 +43,17 @@ public @interface Synchronize {
      *
      * @return the field descriptor
      */
-    String[] on();
+    String[] on() default {};
+
+    /**
+     * For locks which aren't a monitor: the name of a method in the same mixin which takes the lock. It needs to have
+     * the
+     * same parameters as the annotated method, and return the {@link java.util.concurrent.locks.Lock} to unlock
+     * afterwards (also if an exception is thrown), or null if there is nothing to unlock. Give it a unique name.
+     * <p>
+     * This does the same as wrapping the method, but without allocating anything.
+     *
+     * @return the method name
+     */
+    String lock() default "";
 }

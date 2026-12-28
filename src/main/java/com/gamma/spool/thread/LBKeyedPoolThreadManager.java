@@ -1,251 +1,456 @@
 package com.gamma.spool.thread;
 
-import java.util.Comparator;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
-import java.util.function.DoubleSupplier;
-
-import org.jctools.maps.NonBlockingHashMapLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 import com.gamma.spool.config.ThreadManagerConfig;
 import com.gamma.spool.core.SpoolLogger;
-import com.github.bsideup.jabel.Desugar;
-import com.google.common.util.concurrent.ThreadFactoryBuilder;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
-import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
-import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-import it.unimi.dsi.fastutil.objects.ObjectList;
-import it.unimi.dsi.fastutil.objects.ObjectLists;
-import it.unimi.dsi.fastutil.objects.ObjectSet;
+import it.unimi.dsi.fastutil.ints.IntSet;
+import it.unimi.dsi.fastutil.ints.IntSets;
 
 /**
- * Inherits the {@link KeyedPoolThreadManager} class and offers load-balancing capabilities.
+ * Balances the load of the keys (dimensions) over the threads.
+ * <p>
+ * A key has no thread of its own. All keys of a tick go into one queue, the slowest first, and every thread takes the
+ * next key once it's done with its last one. The thread which waits for the keys (the server thread) helps instead of
+ * only waiting. Threads are only woken up if there is enough work for them, so keys which do next to nothing don't cost
+ * anything extra.
+ * <p>
+ * A key is never executed by two threads at once, as {@link #waitUntilAllTasksDone(boolean)} only returns when
+ * everything is done, however long it takes.
  */
 public class LBKeyedPoolThreadManager extends KeyedPoolThreadManager {
 
-    final NonBlockingHashMapLong<String> keyNames = new NonBlockingHashMapLong<>();
+    /** Waking up a thread is only worth it for more work than this (nanoseconds). */
+    private static final long WORTH_A_THREAD = 100_000;
 
-    private final ObjectList<LoadData> loadFactorList = ObjectLists.synchronize(new ObjectArrayList<>(threadLimit));
-    private final Int2ObjectMap<DoubleSupplier> loadSupplierMap = Int2ObjectMaps
-        .synchronize(new Int2ObjectOpenHashMap<>(threadLimit));
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition work = lock.newCondition();
+    private final Condition done = lock.newCondition();
+
+    // Everything below is guarded by the lock, unless noted otherwise.
+    private final ArrayDeque<Task> queue = new ArrayDeque<>();
+    private final Worker[] workers;
+    private int workerCount;
+    private int idleWorkers;
+    private int running;
+    private boolean started;
+    private Throwable error;
+    private long executing;
+
+    // Only used by the thread which submits the keys.
+    private Integer[] lastKeys;
+    private KeyTask[] order = new KeyTask[0];
+    private int untilSort;
+
+    // Read by other threads (GUI, commands, crash reports).
+    private volatile Int2ObjectMap<KeyTask> tasks = new Int2ObjectOpenHashMap<>();
 
     public LBKeyedPoolThreadManager(String name, int threadLimit) {
         super(name, threadLimit);
+        workers = new Worker[threadLimit];
     }
 
     /**
-     * Every x ticks, run once to recalculate the load for each thread (potentially intensive).
+     * Starts executing the task once for every key. {@link #waitUntilAllTasksDone(boolean)} has to be called before
+     * this is called again.
      */
-    public void updatePool() {
-        recalculateLoadFactors();
-        balance();
-        checkForMissingLoadFunctions();
-    }
+    public void executeAll(Integer[] keys, IntConsumer task) {
+        long start = System.nanoTime();
+        if (keys != lastKeys) updateKeys(keys);
+        if (--untilSort <= 0) {
+            untilSort = ThreadManagerConfig.loadBalancerFrequency;
+            sort();
+        }
 
-    protected void recalculateLoadFactors() {
         if (isDisabled) {
+            for (KeyTask key : order) task.accept(key.key);
+            timeOverhead = 0;
             return;
         }
 
-        synchronized (loadFactorList) {
-            loadFactorList.clear();
-
-            ObjectSet<Int2ObjectMap.Entry<DoubleSupplier>> entrySet = loadSupplierMap.int2ObjectEntrySet();
-            for (Int2ObjectMap.Entry<DoubleSupplier> entry : entrySet) {
-                double load = entry.getValue()
-                    .getAsDouble();
-                if (!Double.isFinite(load)) throw new IllegalStateException(
-                    "Load factor for thread " + entry.getIntKey() + " is not finite: " + load);
-                loadFactorList.add(new LoadData(entry.getIntKey(), load));
+        lock.lock();
+        try {
+            double load = 0;
+            for (KeyTask key : order) {
+                key.task = task;
+                queue.add(key);
+                load += key.load;
             }
-            loadFactorList.unstableSort(Comparator.reverseOrder());
+            // The server thread takes the slowest key, the others are for the workers.
+            if (order.length > 1)
+                wakeWorkers((int) Math.min(order.length - 1, Math.ceil((load - order[0].load) / WORTH_A_THREAD - 0.5)));
+        } finally {
+            lock.unlock();
         }
-
-        // loadFactorQueue is now populated with the load factor data for each thread.
-        // We can leave the queue in its place, using it for the later operations.
-        // It will be cleared again at the beginning of this function whenever it runs again.
+        timeOverhead = System.nanoTime() - start;
     }
 
-    private void balance() {
-        if (isDisabled) {
-            return;
+    /**
+     * Makes sure that somebody works on the queue, even if nobody waits for it.
+     */
+    public void startWorkers() {
+        lock.lock();
+        try {
+            wakeWorkers(queue.size());
+        } finally {
+            lock.unlock();
         }
+    }
 
-        if (threads > threadLimit) {
-            ObjectList<LoadData> prioritizedThreads = loadFactorList.subList(0, threadLimit - 1);
-            prioritizedThreads.forEach(loadData -> moveKeyedThread(loadData.key, false));
+    private void updateKeys(Integer[] keys) {
+        Int2ObjectMap<KeyTask> old = tasks;
+        Int2ObjectMap<KeyTask> updated = new Int2ObjectOpenHashMap<>(keys.length);
+        KeyTask[] newOrder = new KeyTask[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            KeyTask key = old.get((int) keys[i]);
+            if (key == null) key = new KeyTask(keys[i]);
+            updated.put(key.key, key);
+            newOrder[i] = key;
+        }
+        order = newOrder;
+        tasks = updated;
+        lastKeys = keys;
+        untilSort = 0;
+    }
 
-            ObjectList<LoadData> toSort = new ObjectArrayList<>();
-            for (long num : keyedPool.keySet()) {
-                // Skip the default thread...
-                if (num == DEFAULT_THREAD_KEY) continue;
-                int key = (int) num;
-                if (!prioritizedThreads.contains(new LoadData(key))) {
-                    LoadData loadData = loadFactorList.get(loadFactorList.indexOf(new LoadData(key)));
-                    toSort.add(loadData);
+    /** Slowest first. This is an insertion sort since the order barely ever changes. */
+    private void sort() {
+        for (int i = 1; i < order.length; i++) {
+            KeyTask key = order[i];
+            int j = i - 1;
+            for (; j >= 0 && order[j].load < key.load; j--) order[j + 1] = order[j];
+            order[j + 1] = key;
+        }
+    }
+
+    private void wakeWorkers(int amount) {
+        if (!started) return;
+        amount = Math.min(amount, workers.length);
+        while (workerCount < amount) {
+            Worker worker = new Worker("Spool-Dimension-" + workerCount);
+            workers[workerCount++] = worker;
+            worker.start();
+        }
+        for (int i = Math.min(amount, idleWorkers); i > 0; i--) work.signal();
+    }
+
+    /**
+     * Takes and executes a task, needs to be called with the lock held.
+     *
+     * @param worker whether this is one of the threads of this manager, and not the one which waits for the tasks
+     */
+    private void executeNext(boolean worker) {
+        Task task = queue.poll();
+        running++;
+        lock.unlock();
+
+        Throwable thrown = null;
+        long start = System.nanoTime();
+        try {
+            // The profiler only shows other threads if they have a root section.
+            if (worker && ThreadManagerConfig.betterTaskProfiling) ExecutionTasks.wrapTask(task)
+                .run();
+            else task.run();
+        } catch (Throwable throwable) {
+            thrown = throwable;
+        }
+        long time = System.nanoTime() - start;
+        task.finished(time);
+
+        lock.lock();
+        running--;
+        executing += time;
+        if (thrown != null) {
+            if (error == null) error = thrown;
+            else if (error != thrown) error.addSuppressed(thrown);
+        }
+        if (running == 0 && queue.isEmpty()) done.signalAll();
+    }
+
+    @Override
+    public void waitUntilAllTasksDone(boolean timeout) {
+        Throwable thrown;
+        lock.lock();
+        try {
+            while (!queue.isEmpty()) executeNext(false);
+
+            long start = System.nanoTime();
+            long limit = TimeUnit.MILLISECONDS.toNanos(
+                timeout ? ThreadManagerConfig.globalRunningSingleThreadTimeout
+                    : ThreadManagerConfig.globalTerminatingSingleThreadTimeout);
+            long left = limit;
+            boolean interrupted = false;
+            while (running > 0 || !queue.isEmpty()) {
+                if (!queue.isEmpty()) {
+                    executeNext(false); // A task submitted another one.
+                    continue;
+                }
+                if (left <= 0) {
+                    // Never continue without them, two threads would tick the same dimension.
+                    warnAboutSlowTasks(System.nanoTime() - start);
+                    left = limit;
+                }
+                try {
+                    left = done.awaitNanos(left);
+                } catch (InterruptedException e) {
+                    interrupted = true;
                 }
             }
-            toSort.unstableSort(Comparator.reverseOrder());
-            for (LoadData loadData : toSort) {
-                moveKeyedThread(loadData.key(), true);
-            }
+            if (interrupted) Thread.currentThread()
+                .interrupt();
+
+            timeWaiting = System.nanoTime() - start;
+            timeExecuting = executing;
+            executing = 0;
+            thrown = error;
+            error = null;
+        } finally {
+            lock.unlock();
         }
+        updateTimes();
+
+        // Rethrown as they are, so a crash report still has the details about the world.
+        if (thrown instanceof RuntimeException) throw (RuntimeException) thrown;
+        if (thrown instanceof Error) throw (Error) thrown;
+        if (thrown != null) throw new RuntimeException("Failed execution for task.", thrown);
     }
 
-    protected void checkForMissingLoadFunctions() {
-        for (LoadData thread : loadFactorList) {
-            if (!this.doesKeyHaveLoadFunction(thread.key))
-                throw new IllegalStateException("Thread " + thread.key + " has no load function assigned.");
-        }
-    }
-
-    public void setLoadFunction(int key, DoubleSupplier loadFactorFunction) {
-        loadSupplierMap.put(key, loadFactorFunction);
-    }
-
-    public boolean doesKeyHaveLoadFunction(int key) {
-        return loadSupplierMap.containsKey(key);
-    }
-
-    public double getLoadFactorForKey(int key) {
-        return loadSupplierMap.get(key)
-            .getAsDouble();
-    }
-
-    protected void moveKeyedThread(int key, boolean moveToRemap) {
-        mappedKeys = null;
-        keys = null;
-        allKeys = null;
-        if (moveToRemap) {
-            if (keyDefaultRemap.containsKey(key) || !keyedPool.containsKey(key)) return;
-            addRemappedThread(key, keyNames.get(key));
-            removeMappedThread(key);
-        } else {
-            if (!keyDefaultRemap.containsKey(key) || keyedPool.containsKey(key)) return;
-            addMappedThread(key, keyDefaultRemap.get(key));
-            removeRemappedThread(key);
-        }
-    }
-
-    private void addMappedThread(int threadKey, String name) {
-        keyedPool.put(
-            threadKey,
-            Executors.newSingleThreadExecutor(
-                new ThreadFactoryBuilder().setNameFormat("Spool-" + name)
-                    .build()));
-        keyNames.put(threadKey, name);
-        threads++;
-    }
-
-    private void addRemappedThread(int threadKey, String name) {
-        keyDefaultRemap.put(threadKey, name);
-        threads++;
-    }
-
-    private void removeRemappedThread(int threadKey) {
-        if (keyDefaultRemap.containsKey(threadKey)) {
-            keyDefaultRemap.remove(threadKey);
-            mappedKeys = null;
-            allKeys = null;
-            threads--;
-            // piss
+    private void warnAboutSlowTasks(long waited) {
+        for (int i = 0; i < workerCount; i++) {
+            Task task = workers[i].current;
+            if (task == null) continue;
+            StringBuilder builder = new StringBuilder();
+            for (StackTraceElement element : workers[i].getStackTrace()) builder.append("\n\tat ")
+                .append(element);
             SpoolLogger.warn(
-                "KeyedPoolThreadManager ({}) removed key ({}) inside remap list, tasks will not be stopped for this key.",
-                this.getName(),
-                threadKey);
+                "Pool ({}) has been waiting for {} for {} ms, it's currently at: {}",
+                name,
+                task,
+                TimeUnit.NANOSECONDS.toMillis(waited),
+                builder);
         }
     }
 
-    public void removeMappedThread(int threadKey) {
-        ExecutorService executor = keyedPool.get(threadKey);
-        if (executor != null) {
-            executor.shutdown();
-            try {
-                if (!executor
-                    .awaitTermination(ThreadManagerConfig.globalTerminatingSingleThreadTimeout, TimeUnit.MILLISECONDS))
-                    executor.shutdownNow();
-            } catch (InterruptedException e) {
-                throw new RuntimeException("Thread termination interrupted: " + e.getMessage());
-            }
-            keyedPool.remove(threadKey);
-            keyNames.remove(threadKey);
-            keys = null;
-            allKeys = null;
-            threads--;
+    // Tasks without a key, or a single key.
+
+    private void submit(Runnable runnable) {
+        if (isDisabled) {
+            runnable.run();
+            return;
+        }
+        lock.lock();
+        try {
+            queue.add(new SingleTask(runnable));
+            wakeWorkers(1);
+        } finally {
+            lock.unlock();
         }
     }
 
     @Override
-    public void addKeyedThread(int threadKey, String name) {
-        if (keyedPool.containsKey(threadKey)) return;
-        if (threads >= threadLimit) {
-            addRemappedThread(threadKey, name);
-            mappedKeys = null;
-            allKeys = null;
-            return;
-        }
-        // Maybe performance loss? This won't happen very often, so not a big problem.
-        addMappedThread(threadKey, name);
-        keys = null;
-        allKeys = null;
+    public void execute(int threadKey, Runnable task) {
+        if (threadKey == MAIN_THREAD_KEY) task.run();
+        else submit(task);
     }
 
     @Override
-    public void removeKeyedThread(int threadKey) {
-        loadSupplierMap.remove(threadKey);
-
-        ExecutorService executor = keyedPool.get(threadKey);
-        if (executor == null) {
-            if (keyDefaultRemap.containsKey(threadKey)) {
-                keyDefaultRemap.remove(threadKey);
-                mappedKeys = null;
-                allKeys = null;
-                threads--;
-                // piss
-                SpoolLogger.warn(
-                    "KeyedPoolThreadManager ({}) removed key ({}) inside remap list, tasks will not be stopped for this key.",
-                    this.getName(),
-                    threadKey);
-            }
-            return;
-        } else {
-            executor.shutdown();
-            try {
-                if (!executor
-                    .awaitTermination(ThreadManagerConfig.globalTerminatingSingleThreadTimeout, TimeUnit.MILLISECONDS))
-                    executor.shutdownNow();
-            } catch (InterruptedException e) {
-                throw new RuntimeException("Thread termination interrupted: " + e.getMessage());
-            }
-            keyedPool.remove(threadKey);
-            keyNames.remove(threadKey);
-            keys = null;
-            allKeys = null;
-        }
-        threads--;
+    public <A> void execute(int threadKey, Consumer<A> task, A arg1) {
+        execute(threadKey, () -> task.accept(arg1));
     }
 
-    @Desugar
-    private record LoadData(int key, double load) implements Comparable<LoadData> {
+    @Override
+    public <A, B> void execute(int threadKey, BiConsumer<A, B> task, final A arg1, final B arg2) {
+        execute(threadKey, () -> task.accept(arg1, arg2));
+    }
 
-        LoadData(int key) {
-            this(key, 0.0d);
+    // Keys can always be executed, there is nothing to add or remove.
+
+    @Override
+    public void addKeyedThread(int threadKey, String name) {}
+
+    @Override
+    public void removeKeyedThread(int threadKey) {}
+
+    @Override
+    public IntSet getKeys() {
+        return tasks.keySet();
+    }
+
+    @Override
+    public IntSet getMappedKeys() {
+        return IntSets.EMPTY_SET;
+    }
+
+    @Override
+    public IntSet getAllKeys() {
+        return tasks.keySet();
+    }
+
+    /**
+     * @return how long the key usually takes, in milliseconds.
+     */
+    public double getLoadFactorForKey(int key) {
+        KeyTask task = tasks.get(key);
+        return task == null ? 0 : task.load / 1000000d;
+    }
+
+    @Override
+    public int getNumThreads() {
+        return workerCount;
+    }
+
+    @Override
+    public Optional<Throwable> getPendingExceptionIfAny() {
+        return Optional.empty(); // Errors are thrown while waiting.
+    }
+
+    @Override
+    public boolean isStarted() {
+        return started;
+    }
+
+    @Override
+    public void startPool() {
+        lock.lock();
+        try {
+            if (started) throw new IllegalStateException("Pool already started (" + this.getName() + ")!");
+            SpoolLogger.debug("Starting pool ({}) with up to {} threads.", this.getName(), workers.length);
+            started = true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void terminatePool() {
+        Worker[] stopped;
+        lock.lock();
+        try {
+            if (!started) return;
+            started = false;
+            queue.clear();
+            stopped = Arrays.copyOf(workers, workerCount);
+            Arrays.fill(workers, null);
+            for (Worker worker : stopped) worker.stopped = true;
+            workerCount = 0;
+            work.signalAll();
+        } finally {
+            lock.unlock();
+        }
+
+        long end = System.nanoTime()
+            + TimeUnit.MILLISECONDS.toNanos(ThreadManagerConfig.globalTerminatingSingleThreadTimeout);
+        try {
+            for (Worker worker : stopped) {
+                worker.join(Math.max(1, TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime())));
+                if (worker.isAlive()) worker.interrupt();
+            }
+        } catch (InterruptedException e) {
+            throw new RuntimeException("Pool termination interrupted: " + e.getMessage());
+        }
+        lastKeys = null;
+        order = new KeyTask[0];
+        tasks = new Int2ObjectOpenHashMap<>();
+    }
+
+    private final class Worker extends Thread {
+
+        /** Only for the warning about slow tasks. */
+        volatile Task current;
+        /** Guarded by the lock. */
+        boolean stopped;
+
+        Worker(String name) {
+            super(name);
+            setDaemon(true);
         }
 
         @Override
-        public int compareTo(LoadData o) {
-            int compared = Double.compare(this.load, o.load);
-            if (compared == 0) return Integer.compare(o.key, this.key);
-            else return compared;
+        public void run() {
+            lock.lock();
+            try {
+                while (!stopped) {
+                    if (queue.isEmpty()) {
+                        idleWorkers++;
+                        try {
+                            work.await();
+                        } catch (InterruptedException ignored) {
+                            // A mod interrupted the thread, there is no reason to stop because of that.
+                        } finally {
+                            idleWorkers--;
+                        }
+                    } else {
+                        current = queue.peek();
+                        executeNext(true);
+                        current = null;
+                    }
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    private abstract static class Task implements Runnable {
+
+        void finished(long time) {}
+    }
+
+    private static final class SingleTask extends Task {
+
+        private final Runnable runnable;
+
+        SingleTask(Runnable runnable) {
+            this.runnable = runnable;
         }
 
         @Override
-        public boolean equals(Object obj) {
-            if (!(obj instanceof LoadData)) return false;
-            return this.key == ((LoadData) obj).key;
+        public void run() {
+            runnable.run();
+        }
+
+        @Override
+        public String toString() {
+            return "a task";
+        }
+    }
+
+    /** One for every key, which are reused every tick. */
+    private static final class KeyTask extends Task {
+
+        final int key;
+        IntConsumer task;
+        /** How long this usually takes in nanoseconds: goes up at once, and down slowly. */
+        volatile double load;
+
+        KeyTask(int key) {
+            this.key = key;
+        }
+
+        @Override
+        public void run() {
+            task.accept(key);
+        }
+
+        @Override
+        void finished(long time) {
+            load = Math.max(time, load + (time - load) * 0.1);
+        }
+
+        @Override
+        public String toString() {
+            return "key " + key;
         }
     }
 }

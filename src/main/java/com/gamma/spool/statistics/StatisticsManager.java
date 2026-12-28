@@ -14,13 +14,13 @@ import net.minecraft.util.MathHelper;
 import net.minecraftforge.common.DimensionManager;
 
 import com.gamma.spool.api.statistics.IStatisticReceiver;
-import com.gamma.spool.api.statistics.IThreadManagerView;
 import com.gamma.spool.api.statistics.SpoolStatistic;
 import com.gamma.spool.api.statistics.Statistic;
 import com.gamma.spool.api.statistics.TimeAmount;
 import com.gamma.spool.config.ThreadsConfig;
 import com.gamma.spool.core.SpoolLogger;
 import com.gamma.spool.core.SpoolManagerOrchestrator;
+import com.gamma.spool.thread.IThreadManager;
 import com.gamma.spool.thread.ManagerNames;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -67,12 +67,12 @@ public class StatisticsManager {
         }
         // Server.
 
-        ImmutableMap<Integer, IThreadManagerView> dimensionThreadingManagerMap = null;
+        ImmutableMap<Integer, IThreadManager> dimensionThreadingManagerMap = null;
 
         if (ThreadsConfig.enableDimensionThreading) {
-            ImmutableMap.Builder<Integer, IThreadManagerView> dimensionThreadingManagerMapBuilder = new ImmutableMap.Builder<>();
+            ImmutableMap.Builder<Integer, IThreadManager> dimensionThreadingManagerMapBuilder = new ImmutableMap.Builder<>();
 
-            IThreadManagerView distanceThreadingManager = SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS
+            IThreadManager distanceThreadingManager = SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS
                 .get(ManagerNames.DIMENSION);
 
             for (int entry : DimensionManager.getIDs()) {
@@ -101,16 +101,16 @@ public class StatisticsManager {
 
         ImmutableMap<Integer, Double> worldMSPT = worldMSPTBuilder.build();
 
-        new SpoolStatistic(
+        SpoolStatistic serverStatistic = new SpoolStatistic(
             MathHelper.average(mc.tickTimeArray) * 1.0E-06,
             worldMSPT,
             ImmutableList.copyOf(SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS.values()),
             dimensionThreadingManagerMap,
-            SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS.get(ManagerNames.DISTANCE),
-            SpoolManagerOrchestrator.REGISTERED_CACHES.get(ManagerNames.DISTANCE)
-                .getCache(),
+            // Distance threading has its own workers (see DistanceUtil), not a thread manager or a cache.
+            null,
+            null,
             distanceThreadingPlayerHashcodeMap);
-        return new Statistic(null);
+        return new Statistic(serverStatistic);
     }
 
     private static double convertToMicroseconds(double amount, TimeUnit from) {

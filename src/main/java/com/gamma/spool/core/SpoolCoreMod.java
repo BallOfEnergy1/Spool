@@ -20,6 +20,7 @@ import com.gamma.spool.config.CompatConfig;
 import com.gamma.spool.config.ConcurrentConfig;
 import com.gamma.spool.config.DebugConfig;
 import com.gamma.spool.config.DistanceThreadingConfig;
+import com.gamma.spool.config.SpeedupsConfig;
 import com.gamma.spool.config.ThreadManagerConfig;
 import com.gamma.spool.config.ThreadsConfig;
 import com.gamma.spool.db.SpoolDBManager;
@@ -61,6 +62,7 @@ public class SpoolCoreMod implements IEarlyMixinLoader, IFMLLoadingPlugin {
             ConfigurationManager.registerConfig(DistanceThreadingConfig.class);
             ConfigurationManager.registerConfig(ConcurrentConfig.class);
             ConfigurationManager.registerConfig(APIConfig.class);
+            ConfigurationManager.registerConfig(SpeedupsConfig.class);
         } catch (ConfigException e) {
             throw new RuntimeException(e);
         }

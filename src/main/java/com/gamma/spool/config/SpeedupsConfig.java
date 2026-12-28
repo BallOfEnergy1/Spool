@@ -7,7 +7,7 @@ import com.gtnewhorizon.gtnhlib.config.Config;
 @Config.RequiresMcRestart
 public class SpeedupsConfig {
 
-    @Config.Comment("Whether or not squids should be allowed to spawn in the world. This can greatly speed up servers, as squids take up a relatively large amount of time.")
+    @Config.Comment("Stops squids from spawning in the world. This can greatly speed up servers, as squids take up a relatively large amount of time.")
     @Config.DefaultBoolean(false)
     @Config.Name("Nuke squids?")
     public static boolean nukeSquids;

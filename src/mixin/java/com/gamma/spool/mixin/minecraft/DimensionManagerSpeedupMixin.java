@@ -62,9 +62,14 @@ public abstract class DimensionManagerSpeedupMixin {
         }
     }
 
-    @Inject(method = "setWorld", at = @At("HEAD"))
+    // Also at the end, as another thread could have cached the old worlds in the meantime.
+    @Inject(method = "setWorld", at = { @At("HEAD"), @At("RETURN") })
     private static void injected(CallbackInfo ci) {
-        spool$worldCache.set(null);
-        spool$idCache.set(null);
+        synchronized (spool$worldCache) {
+            spool$worldCache.set(null);
+        }
+        synchronized (spool$idCache) {
+            spool$idCache.set(null);
+        }
     }
 }

@@ -21,6 +21,7 @@ import com.gamma.spool.config.ThreadsConfig;
 import com.gamma.spool.core.SpoolManagerOrchestrator;
 import com.gamma.spool.thread.KeyedPoolThreadManager;
 import com.gamma.spool.thread.ManagerNames;
+import com.gamma.spool.util.distancemk2.DistanceUtil;
 
 public class CommandSpool extends CommandBase {
 
@@ -61,7 +62,7 @@ public class CommandSpool extends CommandBase {
                     throw new CommandException("Dimension threading disabled.");
 
                 KeyedPoolThreadManager dimensionManager = (KeyedPoolThreadManager) SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS
-                    .get(ManagerNames.DIMENSION.ordinal());
+                    .get(ManagerNames.DIMENSION);
 
                 sender.addChatMessage(new ChatComponentText("Thread stats:"));
                 sender.addChatMessage(
@@ -93,38 +94,12 @@ public class CommandSpool extends CommandBase {
                 if (!ThreadsConfig.isDistanceThreadingEnabled())
                     throw new CommandException("Distance threading disabled.");
 
-                KeyedPoolThreadManager distanceManager = (KeyedPoolThreadManager) SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS
-                    .get(ManagerNames.DISTANCE.ordinal());
-
                 sender.addChatMessage(new ChatComponentText("Thread stats:"));
                 sender.addChatMessage(
                     new ChatComponentText(
                         "   Number of players: " + MinecraftServer.getServer()
                             .getCurrentPlayerCount()));
-                sender.addChatMessage(
-                    new ChatComponentText("   Number of distance threads: " + distanceManager.getNumThreads()));
-                sender.addChatMessage(
-                    new ChatComponentText(
-                        "   Thread keys occupied: " + Arrays.toString(
-                            distanceManager.getKeys()
-                                .toArray())));
-                sender.addChatMessage(
-                    new ChatComponentText(
-                        "   Remapped keys: " + Arrays.toString(
-                            distanceManager.getMappedKeys()
-                                .toArray())));
-
-                sender.addChatMessage(new ChatComponentText("Time stats:"));
-                sender.addChatMessage(
-                    new ChatComponentText(
-                        "   Overhead time: " + String.format("%.2fms", distanceManager.getTimeOverhead() / 1000000d)));
-                sender.addChatMessage(
-                    new ChatComponentText(
-                        "   Waiting time: " + String.format("%.2fms", distanceManager.getTimeWaiting() / 1000000d)));
-                sender.addChatMessage(
-                    new ChatComponentText(
-                        "   Internal execution time: "
-                            + String.format("%.2fms", distanceManager.getTimeExecuting() / 1000000d)));
+                for (String line : DistanceUtil.describe()) sender.addChatMessage(new ChatComponentText("   " + line));
             } else {
                 throw new WrongUsageException("commands.spool.usage.info");
             }
@@ -161,16 +136,6 @@ public class CommandSpool extends CommandBase {
                 new ChatComponentText(
                     EnumChatFormatting.ITALIC + "   threadChunkDistance: "
                         + DistanceThreadingConfig.threadChunkDistance
-                        + EnumChatFormatting.RESET));
-            sender.addChatMessage(
-                new ChatComponentText(
-                    EnumChatFormatting.ITALIC + "   resolveConflicts: "
-                        + DistanceThreadingConfig.resolveConflicts
-                        + EnumChatFormatting.RESET));
-            sender.addChatMessage(
-                new ChatComponentText(
-                    EnumChatFormatting.ITALIC + "   streamParallelizationLevel: "
-                        + DistanceThreadingConfig.streamParallelizationLevel
                         + EnumChatFormatting.RESET));
 
             sender.addChatMessage(new ChatComponentText("Thread manager config: "));
@@ -234,7 +199,8 @@ public class CommandSpool extends CommandBase {
             sender.addChatMessage(
                 new ChatComponentText(
                     EnumChatFormatting.ITALIC + "   distanceMaxThreads: "
-                        + ThreadsConfig.distanceMaxThreads
+                        + ThreadsConfig.getDistanceThreads()
+                        + (ThreadsConfig.distanceMaxThreads == 0 ? " (automatic)" : "")
                         + EnumChatFormatting.RESET));
             sender.addChatMessage(
                 new ChatComponentText(

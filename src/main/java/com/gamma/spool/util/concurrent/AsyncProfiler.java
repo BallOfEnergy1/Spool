@@ -46,10 +46,15 @@ public class AsyncProfiler extends Profiler {
      */
     @Override
     public void clearProfiling() {
+        // Dimensions can still be ticking here, none of them may see only some of these cleared.
+        LOCK.writeLock()
+            .lock();
         this.asyncProfilingMap.clear();
         this.asyncProfilingSections.clear();
         this.asyncSectionList.clear();
         this.asyncTimestampList.clear();
+        LOCK.writeLock()
+            .unlock();
     }
 
     /**
@@ -106,6 +111,12 @@ public class AsyncProfiler extends Profiler {
             long currentTime = System.nanoTime();
 
             LongArrayList thisTimestampList = this.asyncTimestampList.get(thisThreadID);
+            if (thisTimestampList == null || thisTimestampList.isEmpty()) {
+                // Profiling was started while this thread was already in this section.
+                LOCK.readLock()
+                    .unlock();
+                return;
+            }
             long timeThen = thisTimestampList.removeLong(thisTimestampList.size() - 1);
 
             ObjectArrayList<String> thisSectionList = this.asyncSectionList.get(thisThreadID);

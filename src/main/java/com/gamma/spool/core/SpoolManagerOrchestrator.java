@@ -31,16 +31,7 @@ public class SpoolManagerOrchestrator {
 
         if (ThreadsConfig.isDimensionThreadingEnabled()) {
 
-            KeyedPoolThreadManager dimensionManager;
-            if (ThreadManagerConfig.useLoadBalancingDimensionThreadManager)
-                dimensionManager = new LBKeyedPoolThreadManager(
-                    ManagerNames.DIMENSION.getName(),
-                    ThreadsConfig.dimensionMaxThreads);
-            else dimensionManager = new KeyedPoolThreadManager(
-                ManagerNames.DIMENSION.getName(),
-                ThreadsConfig.dimensionMaxThreads);
-
-            REGISTERED_THREAD_MANAGERS.put(ManagerNames.DIMENSION, dimensionManager);
+            REGISTERED_THREAD_MANAGERS.put(ManagerNames.DIMENSION, createDimensionManager());
             SpoolLogger.info("Dimension manager initialized.");
         }
 
@@ -50,5 +41,38 @@ public class SpoolManagerOrchestrator {
                 new ForkThreadManager(ManagerNames.ENTITY_AI.getName(), ThreadsConfig.entityAIMaxThreads));
             SpoolLogger.info("Entity AI manager initialized.");
         }
+
+        if (ThreadsConfig.isRandomTickThreadingEnabled()) {
+            REGISTERED_THREAD_MANAGERS.put(
+                ManagerNames.RANDOM_TICKS,
+                new ForkThreadManager(ManagerNames.RANDOM_TICKS.getName(), ThreadsConfig.randomTickMaxThreads));
+            SpoolLogger.info("Random tick manager initialized.");
+        }
+    }
+
+    private static KeyedPoolThreadManager createDimensionManager() {
+        String name = ManagerNames.DIMENSION.getName();
+        int threads = ThreadsConfig.dimensionMaxThreads;
+        return ThreadManagerConfig.useLoadBalancingDimensionThreadManager ? new LBKeyedPoolThreadManager(name, threads)
+            : new KeyedPoolThreadManager(name, threads);
+    }
+
+    /**
+     * Applies the `useLoadBalancingDimensionThreadManager` config option, which can be changed in-game. This is only
+     * done by the server thread and between two ticks, as the old manager could still be ticking dimensions otherwise.
+     */
+    public static void updateDimensionManager() {
+        IThreadManager manager = REGISTERED_THREAD_MANAGERS.get(ManagerNames.DIMENSION);
+        if (manager == null || manager instanceof LBKeyedPoolThreadManager
+            == ThreadManagerConfig.useLoadBalancingDimensionThreadManager) return;
+
+        manager.waitUntilAllTasksDone();
+        manager.terminatePool();
+        KeyedPoolThreadManager replacement = createDimensionManager();
+        replacement.startPool();
+        REGISTERED_THREAD_MANAGERS.put(ManagerNames.DIMENSION, replacement);
+        SpoolLogger.info(
+            "Replaced dimension thread manager, load-balancing: "
+                + ThreadManagerConfig.useLoadBalancingDimensionThreadManager);
     }
 }

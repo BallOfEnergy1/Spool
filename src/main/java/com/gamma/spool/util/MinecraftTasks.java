@@ -1,39 +1,35 @@
 package com.gamma.spool.util;
 
-import java.util.concurrent.ThreadLocalRandom;
-
-import net.minecraft.block.Block;
 import net.minecraft.crash.CrashReport;
 import net.minecraft.entity.effect.EntityLightningBolt;
 import net.minecraft.init.Blocks;
 import net.minecraft.network.play.server.S03PacketTimeUpdate;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.ReportedException;
-import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.biome.BiomeGenBase;
 import net.minecraft.world.chunk.Chunk;
-import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 import net.minecraftforge.common.DimensionManager;
+
+import com.gamma.spool.util.randomtick.ChunkTick;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 
 public class MinecraftTasks {
 
-    public static void chunkTask(World that, ChunkCoordIntPair pair) {
-        int updateLCG = ThreadLocalRandom.current()
-            .nextInt();
-        int baseX = pair.chunkXPos << 4;
-        int baseZ = pair.chunkZPos << 4;
-        Chunk chunk = that.getChunkFromChunkCoords(pair.chunkXPos, pair.chunkZPos);
+    public static void chunkTask(World that, ChunkTick tick) {
+        int updateLCG = tick.getSeed();
+        int baseX = tick.getX() << 4;
+        int baseZ = tick.getZ() << 4;
+        Chunk chunk = that.getChunkFromChunkCoords(tick.getX(), tick.getZ());
         that.func_147467_a(baseX, baseZ, chunk);
         chunk.func_150804_b(false);
 
         boolean isRaining = that.isRaining();
 
         if (isRaining && that.isThundering() && that.provider.canDoLightning(chunk) && that.rand.nextInt(100000) == 0) {
-            updateLCG = updateLCG * 3 + 1013904223;
+            updateLCG = ChunkTick.next(updateLCG);
             int temp1 = updateLCG >> 2;
             int xCoord = baseX + (temp1 & 15);
             int zCoord = baseZ + (temp1 >> 8 & 15);
@@ -45,7 +41,7 @@ public class MinecraftTasks {
         }
 
         if (that.provider.canDoRainSnowIce(chunk) && that.rand.nextInt(16) == 0) {
-            updateLCG = updateLCG * 3 + 1013904223;
+            updateLCG = ChunkTick.next(updateLCG);
             int temp1 = updateLCG >> 2;
             int xCoord = baseX + (temp1 & 15);
             int zCoord = baseZ + (temp1 >> 8 & 15);
@@ -70,27 +66,7 @@ public class MinecraftTasks {
             }
         }
 
-        for (ExtendedBlockStorage extendedblockstorage : chunk.getBlockStorageArray()) {
-            if (extendedblockstorage != null && extendedblockstorage.getNeedsRandomTick()) {
-                for (int i3 = 0; i3 < 3; ++i3) {
-                    updateLCG = updateLCG * 3 + 1013904223;
-                    int temp1 = updateLCG >> 2;
-                    int xCoord = temp1 & 15;
-                    int zCoord = temp1 >> 8 & 15;
-                    int yCoord = temp1 >> 16 & 15;
-                    Block block = extendedblockstorage.getBlockByExtId(xCoord, yCoord, zCoord);
-
-                    if (block.getTickRandomly()) {
-                        block.updateTick(
-                            that,
-                            xCoord + baseX,
-                            yCoord + extendedblockstorage.getYLocation(),
-                            zCoord + baseZ,
-                            that.rand);
-                    }
-                }
-            }
-        }
+        tick.tickBlocks(that, chunk);
     }
 
     public static void dimensionTask(MinecraftServer that, int id) {

@@ -5,6 +5,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 
 import net.minecraft.block.Block;
 import net.minecraft.block.material.Material;
@@ -22,6 +24,7 @@ import net.minecraft.world.WorldSettings;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.storage.ISaveHandler;
 
+import org.spongepowered.asm.lib.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -33,20 +36,26 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import com.gamma.gammalib.util.concurrent.ConcurrentIntHashMap;
+import com.gamma.spool.api.annotations.Synchronize;
 import com.gamma.spool.async.ImmediateUpdatesAsync;
-import com.gamma.spool.config.ThreadsConfig;
 import com.gamma.spool.core.SpoolCompat;
 import com.gamma.spool.core.SpoolLogger;
+import com.gamma.spool.util.LightLock;
 import com.gamma.spool.util.MinecraftTasks;
 import com.gamma.spool.util.PendingTickList;
 import com.gamma.spool.util.UnmodifiableTreeSet;
 import com.gamma.spool.util.distancemk2.DistanceUtil;
+import com.gamma.spool.util.distancemk2.IDistanceWorld;
+import com.gamma.spool.util.distancemk2.TickBatch;
+import com.gamma.spool.util.distancemk2.TickingBlocks;
+import com.gamma.spool.util.randomtick.ChunkTick;
+import com.gamma.spool.util.randomtick.RandomTicksAhead;
+import com.google.common.base.Throwables;
 import com.mitchej123.hodgepodge.config.FixesConfig;
 import com.mitchej123.hodgepodge.hax.LongChunkCoordIntPairSet;
 
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectLists;
-import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 
 // Apply before ArchaicFix mixins.
 @Mixin(value = WorldServer.class, priority = 999)
@@ -71,8 +80,17 @@ public abstract class WorldServerMixin extends World {
     public abstract void scheduleBlockUpdate(int p_147464_1_, int p_147464_2_, int p_147464_3_, Block p_147464_4_,
         int p_147464_5_);
 
+    @Shadow
+    private int blockEventCacheIndex;
+
+    @Unique
+    private final ReentrantLock spool$blockEventLock = new ReentrantLock();
+
     @Unique
     private PendingTickList spool$pendingTickList;
+
+    @Unique
+    private final RandomTicksAhead spool$randomTicks = new RandomTicksAhead(this);
 
     @Unique
     private ThreadLocal<Integer> spool$currentBlockUpdateRecursiveCallsPerThread = ThreadLocal.withInitial(() -> 0);
@@ -112,18 +130,44 @@ public abstract class WorldServerMixin extends World {
     public void func_147456_g(WorldServer instance) {
         super.func_147456_g();
 
+        TickBatch batch = DistanceUtil.begin(this);
+        RandomTicksAhead chunks = spool$randomTicks;
+        chunks.clear();
+        updateLCG = ChunkTick.next(updateLCG);
+
         Iterator<ChunkCoordIntPair> iterator;
         if (SpoolCompat.isModLoadedFast(SpoolCompat.CompatibleMods.HODGEPODGE)
             && FixesConfig.fixTooManyAllocationsChunkPositionIntPair)
             iterator = ((LongChunkCoordIntPairSet) activeChunkSet).unsafeIterator();
         else iterator = activeChunkSet.iterator();
         while (iterator.hasNext()) {
-            ChunkCoordIntPair chunkcoordintpair = iterator.next();
-            if (ThreadsConfig.isDistanceThreadingEnabled() && DistanceUtil.enabled())
-                DistanceUtil.getExecutor(this, chunkcoordintpair.chunkXPos, chunkcoordintpair.chunkZPos)
-                    .execute(() -> MinecraftTasks.chunkTask(this, chunkcoordintpair));
-            else MinecraftTasks.chunkTask(this, chunkcoordintpair);
+            // Only used right here, because the unsafe iterator reuses one instance for every chunk.
+            ChunkCoordIntPair pair = iterator.next();
+            ChunkTick tick = chunks.add(pair.chunkXPos, pair.chunkZPos, updateLCG);
+            if (batch != null) batch.add(tick.getX(), tick.getZ(), tick);
         }
+
+        if (batch == null) {
+            ChunkTick[] ticks = chunks.getAll();
+            chunks.prepare(ticks, chunks.size());
+            try {
+                for (int i = 0; i < chunks.size(); i++) MinecraftTasks.chunkTask(this, ticks[i]);
+            } finally {
+                chunks.finish();
+            }
+            return;
+        }
+
+        LightLock light = ((IDistanceWorld) this).spool$getLightLock();
+        batch.<ChunkTick>run(TickBatch.Phase.CHUNKS, chunks, tick -> {
+            // Checking the light of new chunks takes thousands of light updates.
+            light.beginShared();
+            try {
+                MinecraftTasks.chunkTask(this, tick);
+            } finally {
+                light.endShared();
+            }
+        }, (tick, error) -> Throwables.propagate(error));
     }
 
     /**
@@ -157,52 +201,18 @@ public abstract class WorldServerMixin extends World {
 
         this.theProfiler.startSection("ticking");
 
-        Iterator<NextTickListEntry> iterator = this.pendingTickListEntriesThisTick.iterator();
+        TickBatch batch = DistanceUtil.begin(this);
+        if (batch != null) {
+            if (!pendingTickListEntriesThisTick.isEmpty()) spool$tickBlocks(batch);
+        } else {
+            Iterator<NextTickListEntry> iterator = this.pendingTickListEntriesThisTick.iterator();
 
-        // noinspection SynchronizeOnNonFinalField
-        synchronized (pendingTickListEntriesThisTick) {
-            while (iterator.hasNext()) {
-                entry = iterator.next();
-                iterator.remove();
-                byte b0 = 0;
-
-                if (this.checkChunksExist(
-                    entry.xCoord - b0,
-                    entry.yCoord - b0,
-                    entry.zCoord - b0,
-                    entry.xCoord + b0,
-                    entry.yCoord + b0,
-                    entry.zCoord + b0)) {
-                    Block block = this.getBlock(entry.xCoord, entry.yCoord, entry.zCoord);
-
-                    if (block.getMaterial() != Material.air && Block.isEqualTo(block, entry.func_151351_a())) {
-                        try {
-                            final int x = entry.xCoord;
-                            final int y = entry.yCoord;
-                            final int z = entry.zCoord;
-                            if (ThreadsConfig.isDistanceThreadingEnabled() && DistanceUtil.enabled())
-                                DistanceUtil.getExecutor(this, x >> 4, z >> 4)
-                                    .execute(() -> block.updateTick(this, x, y, z, this.rand));
-                            else block.updateTick(this, x, y, z, this.rand);
-                        } catch (Throwable throwable1) {
-                            CrashReport crashreport = CrashReport
-                                .makeCrashReport(throwable1, "Exception while ticking a block");
-                            CrashReportCategory crashreportcategory = crashreport.makeCategory("Block being ticked");
-                            int k;
-
-                            try {
-                                k = this.getBlockMetadata(entry.xCoord, entry.yCoord, entry.zCoord);
-                            } catch (Throwable throwable) {
-                                k = -1;
-                            }
-
-                            CrashReportCategory
-                                .func_147153_a(crashreportcategory, entry.xCoord, entry.yCoord, entry.zCoord, block, k);
-                            throw new ReportedException(crashreport);
-                        }
-                    }
-                } else {
-                    this.scheduleBlockUpdate(entry.xCoord, entry.yCoord, entry.zCoord, entry.func_151351_a(), 0);
+            // noinspection SynchronizeOnNonFinalField
+            synchronized (pendingTickListEntriesThisTick) {
+                while (iterator.hasNext()) {
+                    entry = iterator.next();
+                    iterator.remove();
+                    spool$tickBlock(entry);
                 }
             }
         }
@@ -212,48 +222,98 @@ public abstract class WorldServerMixin extends World {
         return !spool$pendingTickList.isEmpty();
     }
 
+    @Unique
+    private void spool$tickBlocks(TickBatch batch) {
+        List<NextTickListEntry> list = pendingTickListEntriesThisTick;
+        // Blocks can check whether they are still going to be updated in this tick, so this has to be the field.
+        TickingBlocks ticking = new TickingBlocks(list);
+        pendingTickListEntriesThisTick = ticking;
+        try {
+            for (NextTickListEntry entry : ticking) batch.add(entry.xCoord >> 4, entry.zCoord >> 4, entry);
+            batch.<NextTickListEntry>run(TickBatch.Phase.BLOCK_UPDATES, entry -> {
+                ticking.remove(entry);
+                spool$tickBlock(entry);
+            }, (entry, error) -> Throwables.propagate(error));
+        } finally {
+            pendingTickListEntriesThisTick = list;
+        }
+    }
+
+    @Unique
+    private void spool$tickBlock(NextTickListEntry entry) {
+        int x = entry.xCoord;
+        int y = entry.yCoord;
+        int z = entry.zCoord;
+
+        if (!this.checkChunksExist(x, y, z, x, y, z)) {
+            this.scheduleBlockUpdate(x, y, z, entry.func_151351_a(), 0);
+            return;
+        }
+
+        Block block = this.getBlock(x, y, z);
+        if (block.getMaterial() == Material.air || !Block.isEqualTo(block, entry.func_151351_a())) return;
+
+        try {
+            block.updateTick(this, x, y, z, this.rand);
+        } catch (Throwable throwable1) {
+            CrashReport crashreport = CrashReport.makeCrashReport(throwable1, "Exception while ticking a block");
+            CrashReportCategory crashreportcategory = crashreport.makeCategory("Block being ticked");
+            int k;
+
+            try {
+                k = this.getBlockMetadata(x, y, z);
+            } catch (Throwable throwable) {
+                k = -1;
+            }
+
+            CrashReportCategory.func_147153_a(crashreportcategory, x, y, z, block, k);
+            throw new ReportedException(crashreport);
+        }
+    }
+
+    @Unique
+    private Lock spool$lockBlockEvents(int x, int y, int z, Block block, int eventId, int eventParameter) {
+        if (spool$blockEventLock == null) return null; // Still in the constructor of the world.
+        spool$blockEventLock.lock();
+        return spool$blockEventLock;
+    }
+
+    /** All distance threads share one list for these. */
+    @Shadow
+    @Synchronize(lock = "spool$lockBlockEvents")
+    public abstract void addBlockEvent(int x, int y, int z, Block blockIn, int eventId, int eventParameter);
+
+    /**
+     * The world has two lists of block events, and switches to the other one before it goes through one. With the lock,
+     * nobody can still be adding to that list afterwards.
+     */
+    @Redirect(
+        method = "func_147488_Z",
+        at = @At(
+            value = "FIELD",
+            opcode = Opcodes.PUTFIELD,
+            target = "Lnet/minecraft/world/WorldServer;blockEventCacheIndex:I"))
+    private void switchBlockEventList(WorldServer instance, int index) {
+        spool$blockEventLock.lock();
+        try {
+            blockEventCacheIndex = index;
+        } finally {
+            spool$blockEventLock.unlock();
+        }
+    }
+
     /**
      * @author mitchej123
      * @reason Spatial index lookup
      */
     @Overwrite
     public List<NextTickListEntry> getPendingBlockUpdates(Chunk chunk, boolean remove) {
-        final var tickIndex = spool$pendingTickList.hodgepodge$getTickIndex();
-        ObjectArrayList<NextTickListEntry> result = null;
-        final int chunkX = chunk.xPosition;
-        final int chunkZ = chunk.zPosition;
-        final int minX = (chunkX << 4) - 2;
+        final int minX = (chunk.xPosition << 4) - 2;
         final int maxX = minX + 18;
-        final int minZ = (chunkZ << 4) - 2;
+        final int minZ = (chunk.zPosition << 4) - 2;
         final int maxZ = minZ + 18;
 
-        for (int dx = -1; dx <= 0; dx++) {
-            for (int dz = -1; dz <= 0; dz++) {
-                final long key = ChunkCoordIntPair.chunkXZ2Int(chunkX + dx, chunkZ + dz);
-                final ObjectOpenHashSet<NextTickListEntry> bucket = tickIndex.get(key);
-                if (bucket == null) continue;
-
-                final Iterator<NextTickListEntry> it = bucket.iterator();
-                while (it.hasNext()) {
-                    final NextTickListEntry entry = it.next();
-
-                    if (!spool$pendingTickList.contains(entry)) {
-                        it.remove();
-                        continue;
-                    }
-
-                    if (entry.xCoord >= minX && entry.xCoord < maxX && entry.zCoord >= minZ && entry.zCoord < maxZ) {
-                        if (remove) {
-                            spool$pendingTickList.removeRaw(entry);
-                            it.remove();
-                        }
-                        if (result == null) result = new ObjectArrayList<>();
-                        result.add(entry);
-                    }
-                }
-                if (bucket.isEmpty()) tickIndex.remove(key);
-            }
-        }
+        ObjectArrayList<NextTickListEntry> result = spool$pendingTickList.getInArea(minX, minZ, maxX, maxZ, remove);
 
         // Vanilla's second loop: scan pendingTickListEntriesThisTick
         for (NextTickListEntry entry : pendingTickListEntriesThisTick) {
@@ -352,9 +412,7 @@ public abstract class WorldServerMixin extends World {
                 entry.setPriority(p_147454_6_);
             }
 
-            if (!this.spool$pendingTickList.contains(entry)) {
-                this.spool$pendingTickList.add(entry);
-            }
+            this.spool$pendingTickList.add(entry); // Ignored if this block is already scheduled.
         }
         if (recursiveUpdateFix) {
             // ------------------------------ RECURSIVE UPDATE FIX ------------------------------
@@ -378,8 +436,6 @@ public abstract class WorldServerMixin extends World {
             entry.setScheduledTime((long) p_147446_5_ + this.worldInfo.getWorldTotalTime());
         }
 
-        if (!this.spool$pendingTickList.contains(entry)) {
-            this.spool$pendingTickList.add(entry);
-        }
+        this.spool$pendingTickList.add(entry); // Ignored if this block is already scheduled.
     }
 }
