@@ -7,6 +7,13 @@ on:
   push:
     branches: [ master, main ]
 
+# The shared workflow can only use permissions which are listed here.
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+  statuses: write
+
 jobs:
   build-and-test:
     uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/build-and-test.yml@master
