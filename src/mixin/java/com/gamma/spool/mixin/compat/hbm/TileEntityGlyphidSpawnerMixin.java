@@ -3,7 +3,6 @@ package com.gamma.spool.mixin.compat.hbm;
 import java.util.ArrayList;
 import java.util.List;
 
-import net.minecraft.entity.Entity;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.world.EnumDifficulty;
@@ -43,14 +42,12 @@ public abstract class TileEntityGlyphidSpawnerMixin extends TileEntity {
             this.initialSpawn = false;
             int count = 0;
 
-            // noinspection SynchronizeOnNonFinalField
-            synchronized (this.worldObj.loadedEntityList) {
-                for (Entity e : this.worldObj.loadedEntityList) {
-                    if (e instanceof EntityGlyphid) {
-                        ++count;
-                        if ((double) count >= MobConfig.spawnMax) {
-                            return;
-                        }
+            // The list only locks single operations, so it can't be iterated while other regions add entities.
+            for (Object e : this.worldObj.loadedEntityList.toArray()) {
+                if (e instanceof EntityGlyphid) {
+                    ++count;
+                    if ((double) count >= MobConfig.spawnMax) {
+                        return;
                     }
                 }
             }

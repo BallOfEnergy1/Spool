@@ -16,7 +16,14 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.longs.LongSpliterator;
 
-public class RWLockedLongSet implements ReadWriteLock, LongSet {
+/**
+ * Extends {@link LongOpenHashSet} as some mods cast the set of chunks to unload to it (Hodgepodge 2.7.156, for
+ * example).
+ * The set of the superclass always stays empty, so every method has to be overridden which would use its fields. The
+ * variants of
+ * {@code forEach} and {@code removeIf} with fastutil's own types are final, but they only call the other ones.
+ */
+public class RWLockedLongSet extends LongOpenHashSet implements ReadWriteLock {
 
     private final ReadWriteLock lock;
     private final LongSet wrapped;
@@ -24,6 +31,56 @@ public class RWLockedLongSet implements ReadWriteLock, LongSet {
     public RWLockedLongSet(ReadWriteLock lock, LongSet wrapped) {
         this.lock = lock;
         this.wrapped = wrapped;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (o == this) return true;
+        lock.readLock()
+            .lock();
+        try {
+            return wrapped.equals(o);
+        } finally {
+            lock.readLock()
+                .unlock();
+        }
+    }
+
+    @Override
+    public int hashCode() {
+        lock.readLock()
+            .lock();
+        try {
+            return wrapped.hashCode();
+        } finally {
+            lock.readLock()
+                .unlock();
+        }
+    }
+
+    @Override
+    public LongOpenHashSet clone() {
+        lock.readLock()
+            .lock();
+        try {
+            return new LongOpenHashSet(wrapped);
+        } finally {
+            lock.readLock()
+                .unlock();
+        }
+    }
+
+    @Override
+    public void ensureCapacity(int capacity) {}
+
+    @Override
+    public boolean trim() {
+        return true;
+    }
+
+    @Override
+    public boolean trim(int n) {
+        return true;
     }
 
     public LongSet getWrapped() {
@@ -319,18 +376,6 @@ public class RWLockedLongSet implements ReadWriteLock, LongSet {
     }
 
     @Override
-    public boolean removeIf(it.unimi.dsi.fastutil.longs.LongPredicate filter) {
-        lock.writeLock()
-            .lock();
-        try {
-            return wrapped.removeIf(filter);
-        } finally {
-            lock.writeLock()
-                .unlock();
-        }
-    }
-
-    @Override
     public boolean retainAll(LongCollection c) {
         lock.writeLock()
             .lock();
@@ -370,18 +415,6 @@ public class RWLockedLongSet implements ReadWriteLock, LongSet {
 
     @Override
     public void forEach(LongConsumer action) {
-        lock.readLock()
-            .lock();
-        try {
-            wrapped.forEach(action);
-        } finally {
-            lock.readLock()
-                .unlock();
-        }
-    }
-
-    @Override
-    public void forEach(it.unimi.dsi.fastutil.longs.LongConsumer action) {
         lock.readLock()
             .lock();
         try {

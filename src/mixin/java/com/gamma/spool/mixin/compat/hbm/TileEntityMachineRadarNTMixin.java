@@ -1,5 +1,6 @@
 package com.gamma.spool.mixin.compat.hbm;
 
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 
@@ -9,8 +10,6 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 
 import com.hbm.tileentity.machine.TileEntityMachineRadarNT;
 
-import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-
 @Mixin(value = TileEntityMachineRadarNT.class, remap = false)
 public abstract class TileEntityMachineRadarNTMixin {
 
@@ -19,8 +18,7 @@ public abstract class TileEntityMachineRadarNTMixin {
         at = @At(value = "INVOKE", target = "Ljava/util/List;iterator()Ljava/util/Iterator;", ordinal = 0))
     private static Iterator<?> updateSystem(List<?> instance) {
         // world.loadedEntityList
-        synchronized (instance) {
-            return new ObjectArrayList<>(instance).iterator();
-        }
+        return Arrays.asList(instance.toArray())
+            .iterator();
     }
 }

@@ -13,6 +13,7 @@ public class SpoolTransformerHandler implements IHook {
 
     public void register() {
         ASMRegistry.registerCheck(Spool.MODID, new UnsafeIterationHandler());
+        ASMRegistry.register(Spool.MODID, new SharedFlagTransformer());
         ASMRegistry.registerHook(this);
     }
 

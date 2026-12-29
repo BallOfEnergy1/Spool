@@ -1,7 +1,9 @@
 package com.gamma.spool.thread;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
@@ -9,6 +11,9 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.IntUnaryOperator;
+
+import org.jetbrains.annotations.Nullable;
 
 import com.gamma.spool.config.ThreadManagerConfig;
 import com.gamma.spool.core.SpoolLogger;
@@ -64,8 +69,10 @@ public class LBKeyedPoolThreadManager extends KeyedPoolThreadManager {
     /**
      * Starts executing the task once for every key. {@link #waitUntilAllTasksDone(boolean)} has to be called before
      * this is called again.
+     *
+     * @param groupOf keys with the same group are never executed at the same time, or null if there are no groups
      */
-    public void executeAll(Integer[] keys, IntConsumer task) {
+    public void executeAll(Integer[] keys, IntConsumer task, @Nullable IntUnaryOperator groupOf) {
         long start = System.nanoTime();
         if (keys != lastKeys) updateKeys(keys);
         if (--untilSort <= 0) {
@@ -79,17 +86,18 @@ public class LBKeyedPoolThreadManager extends KeyedPoolThreadManager {
             return;
         }
 
+        for (KeyTask key : order) key.task = task;
+        Task[] batch = groupOf == null ? order : group(groupOf);
         lock.lock();
         try {
             double load = 0;
-            for (KeyTask key : order) {
-                key.task = task;
-                queue.add(key);
-                load += key.load;
+            for (Task next : batch) {
+                queue.add(next);
+                load += next.load;
             }
-            // The server thread takes the slowest key, the others are for the workers.
-            if (order.length > 1)
-                wakeWorkers((int) Math.min(order.length - 1, Math.ceil((load - order[0].load) / WORTH_A_THREAD - 0.5)));
+            // The server thread takes the slowest one, the others are for the workers.
+            if (batch.length > 1)
+                wakeWorkers((int) Math.min(batch.length - 1, Math.ceil((load - batch[0].load) / WORTH_A_THREAD - 0.5)));
         } finally {
             lock.unlock();
         }
@@ -132,6 +140,24 @@ public class LBKeyedPoolThreadManager extends KeyedPoolThreadManager {
             for (; j >= 0 && order[j].load < key.load; j--) order[j + 1] = order[j];
             order[j + 1] = key;
         }
+    }
+
+    /** Puts all keys of a group into one task. Slowest first, like {@link #order}. */
+    private Task[] group(IntUnaryOperator groupOf) {
+        Int2ObjectMap<GroupTask> groups = new Int2ObjectOpenHashMap<>();
+        List<GroupTask> batch = new ArrayList<>(order.length);
+        for (KeyTask key : order) {
+            int id = groupOf.applyAsInt(key.key);
+            GroupTask group = groups.get(id);
+            if (group == null) {
+                groups.put(id, group = new GroupTask());
+                batch.add(group);
+            }
+            group.keys.add(key);
+            group.load += key.load;
+        }
+        batch.sort((a, b) -> Double.compare(b.load, a.load));
+        return batch.toArray(new Task[0]);
     }
 
     private void wakeWorkers(int amount) {
@@ -404,6 +430,9 @@ public class LBKeyedPoolThreadManager extends KeyedPoolThreadManager {
 
     private abstract static class Task implements Runnable {
 
+        /** How long this usually takes in nanoseconds. */
+        volatile double load;
+
         void finished(long time) {}
     }
 
@@ -431,8 +460,6 @@ public class LBKeyedPoolThreadManager extends KeyedPoolThreadManager {
 
         final int key;
         IntConsumer task;
-        /** How long this usually takes in nanoseconds: goes up at once, and down slowly. */
-        volatile double load;
 
         KeyTask(int key) {
             this.key = key;
@@ -443,6 +470,7 @@ public class LBKeyedPoolThreadManager extends KeyedPoolThreadManager {
             task.accept(key);
         }
 
+        /** The load goes up at once, and down slowly. */
         @Override
         void finished(long time) {
             load = Math.max(time, load + (time - load) * 0.1);
@@ -451,6 +479,26 @@ public class LBKeyedPoolThreadManager extends KeyedPoolThreadManager {
         @Override
         public String toString() {
             return "key " + key;
+        }
+    }
+
+    /** Keys which must not be executed at the same time, so they are executed one after another. */
+    private static final class GroupTask extends Task {
+
+        final List<KeyTask> keys = new ArrayList<>(2);
+
+        @Override
+        public void run() {
+            for (KeyTask key : keys) {
+                long start = System.nanoTime();
+                key.run();
+                key.finished(System.nanoTime() - start);
+            }
+        }
+
+        @Override
+        public String toString() {
+            return keys.toString();
         }
     }
 }

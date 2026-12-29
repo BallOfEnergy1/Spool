@@ -118,6 +118,7 @@ public class SpoolMixinCore implements IMixinConfigPlugin, ILateMixinLoader {
     @NotNull
     @Override
     public List<String> getMixins(Set<String> loadedMods) {
+        SpoolCompat.addFoundMods(loadedMods); // For `shouldApplyMixin`.
         List<String> mixins = new ArrayList<>(IMixins.getLateMixins(Mixins.class, loadedMods));
         mixins.addAll(SpoolCoreMod.lateMixins);
         return mixins;

@@ -1,6 +1,7 @@
 package com.gamma.spool.core;
 
 import java.util.EnumSet;
+import java.util.Set;
 
 import com.gamma.spool.api.annotations.SkipSpoolASMChecks;
 import com.gamma.spool.config.CompatConfig;
@@ -21,6 +22,9 @@ public class SpoolCompat {
         SUPERNOVA("supernova", "com.mitchej123.supernova.core.SupernovaCore"),
         ARCHAICFIX("archaicfix", "org.embeddedt.archaicfix.ArchaicCore"),
         GTNHLIB("gtnhlib", "com.gtnewhorizon.gtnhlib.core.GTNHLibCore"),
+        AE2("appliedenergistics2", "appeng.transformer.AppEngCore"),
+        AE2_STUFF("ae2stuff"),
+        MINETWEAKER("MineTweaker3"),
         HBM("hbm", "com.hbm.main.MainRegistry", true);
 
         public final String modID;
@@ -96,6 +100,18 @@ public class SpoolCompat {
         logChange("COMPAT", "Mod compat lifecycle", String.format("Early compat loaded: %s", compatSet));
 
         isEarlyCompatReady = true;
+    }
+
+    /**
+     * Happens right before the late mixins are chosen, with all mods which FML has found. The early checks can't find
+     * mods without a coremod outside of the development environment, as their files aren't on the classpath yet.
+     */
+    public static void addFoundMods(Set<String> modIDs) {
+        for (String modID : modIDs) {
+            if (isModLoaded(modID)) continue;
+            addMod(modID);
+            if (isModLoaded(modID)) SpoolLogger.compatInfo("Found mod for late compat: " + modID);
+        }
     }
 
     /**

@@ -9,7 +9,9 @@ import com.gamma.spool.Tags;
 import com.gamma.spool.api.SpoolAPI;
 import com.gamma.spool.api.annotations.SkipSpoolASMChecks;
 import com.gamma.spool.commands.CommandSpool;
+import com.gamma.spool.compat.appliedenergistics2.NetworkLinks;
 import com.gamma.spool.compat.hbm.HBMCompat;
+import com.gamma.spool.compat.minetweaker.MineTweakerCompat;
 import com.gamma.spool.config.APIConfig;
 import com.gamma.spool.config.DebugConfig;
 import com.gamma.spool.config.ThreadManagerConfig;
@@ -22,6 +24,7 @@ import com.gamma.spool.thread.KeyedPoolThreadManager;
 import com.gamma.spool.thread.LBKeyedPoolThreadManager;
 import com.gamma.spool.util.BusLatchRegistry;
 import com.gamma.spool.util.distancemk2.DistanceUtil;
+import com.gamma.spool.util.distancemk2.WorldLinks;
 import com.gamma.spool.watchdog.Watchdog;
 import com.google.common.collect.ImmutableList;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
@@ -190,6 +193,9 @@ public class Spool {
     @EventHandler
     public void serverAboutToStart(FMLServerAboutToStartEvent event) {
         if (SpoolCompat.isModLoadedFast(SpoolCompat.CompatibleMods.HBM)) HBMCompat.fillImmuneEntities();
+        if (SpoolCompat.isModLoadedFast(SpoolCompat.CompatibleMods.MINETWEAKER))
+            MineTweakerCompat.fillEntityDefinitions();
+        if (SpoolCompat.isModLoadedFast(SpoolCompat.CompatibleMods.AE2)) NetworkLinks.init();
 
         SpoolLogger.info("Starting Spool threads...");
 
@@ -240,6 +246,7 @@ public class Spool {
             SpoolLogger.info("Disabling distance threading...");
             DistanceUtil.disable();
         }
+        WorldLinks.clear();
 
         SpoolLogger.info("Spool threads terminated.");
     }

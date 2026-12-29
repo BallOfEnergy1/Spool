@@ -19,7 +19,7 @@ public abstract class BlockFurnaceMixin {
             target = "Lnet/minecraft/block/BlockFurnace;field_149934_M:Z",
             opcode = Opcodes.PUTSTATIC))
     private static void setKeepItems(boolean value) {
-        BlockScratch.KEEP_FURNACE_ITEMS.set(value);
+        BlockScratch.setFlag(value, BlockScratch.KEEP_FURNACE_ITEMS, false);
     }
 
     @Redirect(
@@ -29,6 +29,6 @@ public abstract class BlockFurnaceMixin {
             target = "Lnet/minecraft/block/BlockFurnace;field_149934_M:Z",
             opcode = Opcodes.GETSTATIC))
     private boolean getKeepItems() {
-        return BlockScratch.KEEP_FURNACE_ITEMS.get();
+        return BlockScratch.getFlag(BlockScratch.KEEP_FURNACE_ITEMS, false);
     }
 }

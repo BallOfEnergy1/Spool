@@ -64,7 +64,8 @@ dependencies {
 
     devOnlyNonPublishable(rfg.deobf("maven.modrinth:bugtorch:1.2.14"))
 
-    devOnlyNonPublishable("com.github.GTNewHorizons:Applied-Energistics-2-Unofficial:rv3-beta-805-GTNH:dev")
+    devOnlyNonPublishable("com.github.GTNewHorizons:Applied-Energistics-2-Unofficial:rv3-beta-960-GTNH:dev")
+    compileOnly("com.github.GTNewHorizons:ae2stuff:0.10.19-GTNH:dev") { transitive = false }
 
     devOnlyNonPublishable("com.github.GTNewHorizons:ServerUtilities:2.1.52:dev")
 

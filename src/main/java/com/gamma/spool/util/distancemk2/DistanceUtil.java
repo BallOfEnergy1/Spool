@@ -89,8 +89,11 @@ public class DistanceUtil {
                     + regions.chunkCount()
                     + " chunks in "
                     + regions.regionCount()
-                    + " regions");
+                    + " regions"
+                    + (WorldLinks.groupOf(world.provider.dimensionId) == world.provider.dimensionId ? ""
+                        : ", takes turns with dimension " + WorldLinks.groupOf(world.provider.dimensionId)));
         }
+        lines.add("Links between regions or dimensions: " + WorldLinks.count());
         return lines;
     }
 
@@ -116,8 +119,14 @@ public class DistanceUtil {
                 loaded.toArray(regions.buffer(count));
             }
         }
-        regions.update(count);
+        int dimension = world.provider.dimensionId;
+        regions.update(
+            count,
+            MinecraftServer.getServer()
+                .getTickCounter(),
+            WorldLinks.hasLinkedChunks(dimension));
         linkPlayers(world, regions);
+        WorldLinks.apply(dimension, regions);
     }
 
     /** Players in range of each other share a thread, even if the chunks between them aren't loaded. */

@@ -35,7 +35,13 @@ import com.gamma.spool.thread.LBKeyedPoolThreadManager;
 import com.gamma.spool.thread.ManagerNames;
 import com.gamma.spool.util.MinecraftTasks;
 import com.gamma.spool.util.concurrent.AsyncProfiler;
+import com.gamma.spool.util.distancemk2.DistanceUtil;
+import com.gamma.spool.util.distancemk2.WorldLinks;
 
+import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntList;
 import it.unimi.dsi.fastutil.ints.IntSet;
 
 @Mixin(MinecraftServer.class)
@@ -67,6 +73,10 @@ public abstract class MinecraftServerMixin implements ICommandSender, Runnable, 
     @Unique
     private boolean spool$ticksDuringSleep;
 
+    /** Whether the dimensions have to tick after the server thread is done with this tick. */
+    @Unique
+    private boolean spool$tickAfterwards;
+
     @Inject(method = "<init>", at = @At("RETURN"))
     private void init(CallbackInfo ci) {
         theProfiler = new AsyncProfiler(); // New async profiler.
@@ -78,6 +88,7 @@ public abstract class MinecraftServerMixin implements ICommandSender, Runnable, 
         this.theProfiler.startSection("spoolWaiting");
         SpoolManagerOrchestrator.REGISTERED_THREAD_MANAGERS.values()
             .forEach(IThreadManager::waitUntilAllTasksDone);
+        WorldLinks.setTicking(false);
         this.theProfiler.endSection();
         this.theProfiler.endSection();
     }
@@ -85,6 +96,8 @@ public abstract class MinecraftServerMixin implements ICommandSender, Runnable, 
     @Unique
     private void spool$tickDimensions() {
         Integer[] ids = DimensionManager.getIDs(this.tickCounter % 200 == 0);
+        WorldLinks.update();
+        WorldLinks.setTicking(ThreadsConfig.isDimensionThreadingEnabled() || DistanceUtil.enabled());
 
         if (!ThreadsConfig.isDimensionThreadingEnabled()) {
             for (int id : ids) spool$dimensionTask.accept(id);
@@ -95,7 +108,8 @@ public abstract class MinecraftServerMixin implements ICommandSender, Runnable, 
             .get(ManagerNames.DIMENSION);
 
         if (dimensionManager instanceof LBKeyedPoolThreadManager) {
-            ((LBKeyedPoolThreadManager) dimensionManager).executeAll(ids, spool$dimensionTask);
+            ((LBKeyedPoolThreadManager) dimensionManager)
+                .executeAll(ids, spool$dimensionTask, WorldLinks.hasGroups() ? WorldLinks::groupOf : null);
             return;
         }
 
@@ -114,9 +128,21 @@ public abstract class MinecraftServerMixin implements ICommandSender, Runnable, 
                 dimensionManager.removeKeyedThread(id);
         }
 
-        for (final int id : ids) {
-            dimensionManager.execute(id, spool$dimensionTask::accept, id);
+        if (!WorldLinks.hasGroups()) {
+            for (final int id : ids) dimensionManager.execute(id, spool$dimensionTask::accept, id);
+            return;
         }
+
+        // Linked dimensions take turns, on the thread of the first one.
+        Int2ObjectMap<IntList> groups = new Int2ObjectLinkedOpenHashMap<>();
+        for (int id : ids) {
+            int group = WorldLinks.groupOf(id);
+            IntList members = groups.get(group);
+            if (members == null) groups.put(group, members = new IntArrayList());
+            members.add(id);
+        }
+        for (IntList members : groups.values()) dimensionManager
+            .execute(members.getInt(0), () -> { for (int id : members) spool$dimensionTask.accept(id); });
     }
 
     @Unique
@@ -145,23 +171,11 @@ public abstract class MinecraftServerMixin implements ICommandSender, Runnable, 
      */
     @Overwrite
     public void updateTimeLightAndEntities() {
-        // The option can be changed at any time, so this is only about what the last tick did.
-        if (spool$ticksDuringSleep) {
-            spool$ticksDuringSleep = false;
-            spool$finishTick(); // Everything which is left from the last tick.
-        }
-
         if (ThreadManagerConfig.allowProcessingDuringSleep) {
             this.theProfiler.startSection("levels");
             net.minecraftforge.common.chunkio.ChunkIOExecutor.tick();
             spool$tickNetwork();
-
-            // Last, so the dimensions can continue to tick while the server thread is done with its tick and sleeps.
-            this.theProfiler.endStartSection("dimensions");
-            spool$ticksDuringSleep = true;
-            spool$tickDimensions();
-            if (this.tickCounter % 900 == 0) spool$finishTick(); // The worlds are saved now.
-            else spool$startWorkers();
+            spool$tickAfterwards = true;
         } else {
             this.theProfiler.startSection("levels");
             net.minecraftforge.common.chunkio.ChunkIOExecutor.tick();
@@ -171,6 +185,41 @@ public abstract class MinecraftServerMixin implements ICommandSender, Runnable, 
         }
 
         this.theProfiler.endSection();
+    }
+
+    /**
+     * Everything which is left from the last tick. Mods expect that nothing is ticking while they handle the server
+     * tick events, so this has to be the first thing. The option can be changed at any time, so this is only about what
+     * the last tick did.
+     */
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void tickHead(CallbackInfo ci) {
+        spool$finishTickDuringSleep();
+    }
+
+    /** When singleplayer is paused, the worlds are saved without another tick. */
+    @Inject(method = "saveAllWorlds", at = @At("HEAD"))
+    private void saveAllWorldsHead(boolean dontLog, CallbackInfo ci) {
+        spool$finishTickDuringSleep();
+    }
+
+    @Unique
+    private void spool$finishTickDuringSleep() {
+        if (!spool$ticksDuringSleep) return;
+        spool$ticksDuringSleep = false;
+        spool$finishTick();
+    }
+
+    /**
+     * Last, so commands, saving, and the events of mods are done before the dimensions tick while the server sleeps.
+     */
+    @Inject(method = "tick", at = @At("RETURN"))
+    private void tickReturn(CallbackInfo ci) {
+        if (!spool$tickAfterwards) return;
+        spool$tickAfterwards = false;
+        spool$ticksDuringSleep = true;
+        spool$tickDimensions();
+        spool$startWorkers();
     }
 
     @Unique

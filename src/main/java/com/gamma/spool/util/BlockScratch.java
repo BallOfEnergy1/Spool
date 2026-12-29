@@ -31,8 +31,23 @@ public final class BlockScratch {
         public int part;
     }
 
-    /** True while a furnace is replaced by its other state, it shouldn't drop its items then. */
-    public static final ThreadLocal<Boolean> KEEP_FURNACE_ITEMS = ThreadLocal.withInitial(() -> false);
+    public static final int FLAG_COUNT = 32;
+
+    /** The flag which is true while a furnace is replaced by its other state, it shouldn't drop its items then. */
+    public static final int KEEP_FURNACE_ITEMS = 0;
+
+    /** Whether the flags are different from their initial value. */
+    private static final ThreadLocal<boolean[]> FLAGS = ThreadLocal.withInitial(() -> new boolean[FLAG_COUNT]);
+
+    /** Static flags of blocks, also of other mods, see {@code SharedFlagTransformer} which adds the calls. */
+    public static boolean getFlag(int flag, boolean initialValue) {
+        return FLAGS.get()[flag] != initialValue;
+    }
+
+    /** The value is the first parameter, as that's the order on the stack. */
+    public static void setFlag(boolean value, int flag, boolean initialValue) {
+        FLAGS.get()[flag] = value != initialValue;
+    }
 
     /** Vanilla's leaf decay, this is the size it uses. */
     public static final ThreadLocal<int[]> LEAF_DECAY = ThreadLocal.withInitial(() -> new int[32 * 32 * 32]);
